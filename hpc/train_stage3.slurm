@@ -6,7 +6,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=6
-#SBATCH --mem=22G
+#SBATCH --mem=32G
 #SBATCH --time=24:00:00
 #SBATCH --signal=B:USR1@300
 #SBATCH --output=logs/train_s3_%j.out
@@ -20,6 +20,7 @@ module load languages/python/3.12.3
 source "/user/work/${USER}/envs/kmdigitize/bin/activate"
 
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export WANDB_MODE=offline
 export TORCH_HOME="/user/work/${USER}/cache/torch"
 export HF_HOME="/user/work/${USER}/cache/hf"

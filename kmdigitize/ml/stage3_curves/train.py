@@ -250,11 +250,17 @@ def main() -> None:
                     f"(restored {n_restored} BN buffer(s)).",
                     flush=True,
                 )
+                # Explicitly release the forward autograd graph before the next batch so
+                # two forward graphs never coexist in VRAM on an 11 GB GPU!
+                del out, loss, m, batch
                 optimizer.zero_grad(set_to_none=True)
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
                 continue
 
             scaled_loss = loss / float(args.grad_accum)
             scaler.scale(scaled_loss).backward()
+            del out, loss, scaled_loss, batch
 
             if (b_idx + 1) % args.grad_accum == 0 or (b_idx + 1) == len(train_loader):
                 if scaler.is_enabled():
