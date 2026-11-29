@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import os
 import random
 import signal
 import sys
@@ -15,7 +16,7 @@ from torch.utils.data import DataLoader
 
 from kmdigitize.data_gen.sharding import ShardedSampleIndex
 from kmdigitize.ml.stage3_curves.dataset import KMCurveDataset
-from kmdigitize.ml.stage3_curves.losses import KMMultiTaskLoss
+from kmdigitize.ml.stage3_curves.losses import KMMultiTaskLoss, censor_keypoint_prf1
 from kmdigitize.ml.stage3_curves.model import KMCurveExtractorNet
 
 
@@ -109,17 +110,20 @@ def _restore_rng_state(state: dict) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train Stage 3 v3 KM curve & censoring extractor.")
+    parser = argparse.ArgumentParser(description="Train Stage 3 v3.1 KM curve & censoring extractor.")
     parser.add_argument("--data-root", type=Path, required=True)
-    parser.add_argument("--out-dir", type=Path, default=Path("checkpoints/stage3"))
+    parser.add_argument("--out-dir", type=Path, default=Path("checkpoints/stage3_v2"))
+    parser.add_argument("--init-weights", type=Path, default=None, help="Optional checkpoint to warm-start model/EMA weights (fresh optimizer/schedule)")
     parser.add_argument("--backbone", type=str, default="convnext_small.fb_in22k")
     parser.add_argument("--img-width", type=int, default=1024)
     parser.add_argument("--img-height", type=int, default=512)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--grad-accum", type=int, default=2)
-    parser.add_argument("--epochs", type=int, default=15)
-    parser.add_argument("--lr", type=float, default=2e-4)
-    parser.add_argument("--warmup-steps", type=int, default=500)
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--lr", type=float, default=1.5e-4)
+    parser.add_argument("--warmup-steps", type=int, default=400)
+    parser.add_argument("--pass1-prob", type=float, default=0.20, help="Fraction of train samples using Pass-1 (has_swatch=0, seed_map=0)")
+    parser.add_argument("--val-aux-max", type=int, default=1000, help="Max val samples for seed-only & Pass-1 aux eval passes")
     parser.add_argument("--amp", choices=["auto", "none", "fp16", "bf16"], default="auto")
     parser.add_argument("--num-workers", type=int, default=6)
     parser.add_argument("--exclude-engine", action="append", default=[], help="Exclude engine(s) for LOPO test")
@@ -133,16 +137,37 @@ def main() -> None:
 
     n_val = max(1, int(round(0.05 * len(index))))
     all_idx = np.random.default_rng(42).permutation(len(index)).tolist()
-    train_ds = KMCurveDataset(index, indices=all_idx[:-n_val], img_width=args.img_width, img_height=args.img_height, is_train=True)
-    val_ds = KMCurveDataset(index, indices=all_idx[-n_val:], img_width=args.img_width, img_height=args.img_height, is_train=False)
+    val_indices = all_idx[-n_val:]
+    val_aux_indices = val_indices[: min(len(val_indices), max(1, args.val_aux_max))]
+
+    train_ds = KMCurveDataset(
+        index, indices=all_idx[:-n_val], img_width=args.img_width, img_height=args.img_height,
+        is_train=True, pass1_prob=args.pass1_prob,
+    )
+    val_swatch_ds = KMCurveDataset(
+        index, indices=val_indices, img_width=args.img_width, img_height=args.img_height,
+        is_train=False, eval_mode="swatch_only",
+    )
+    val_seed_ds = KMCurveDataset(
+        index, indices=val_aux_indices, img_width=args.img_width, img_height=args.img_height,
+        is_train=False, eval_mode="seed_only",
+    )
+    val_pass1_ds = KMCurveDataset(
+        index, indices=val_aux_indices, img_width=args.img_width, img_height=args.img_height,
+        is_train=False, eval_mode="pass1",
+    )
 
     def _worker_init(worker_id: int) -> None:
         info = torch.utils.data.get_worker_info()
         if info is not None and hasattr(info.dataset, "rng"):
-            info.dataset.rng = np.random.default_rng(12345 + worker_id * 1009)
+            # torch.initial_seed() varies cleanly across both workers AND epochs!
+            seed = (int(torch.initial_seed()) + worker_id * 1009) % (2**32)
+            info.dataset.rng = np.random.default_rng(seed)
 
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, pin_memory=True, drop_last=True, worker_init_fn=_worker_init)
-    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=True, worker_init_fn=_worker_init)
+    val_swatch_loader = DataLoader(val_swatch_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=True)
+    val_seed_loader = DataLoader(val_seed_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=True)
+    val_pass1_loader = DataLoader(val_pass1_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = KMCurveExtractorNet(backbone_name=args.backbone, pretrained=True).to(device)
@@ -174,9 +199,10 @@ def main() -> None:
 
     amp_dtype = torch.bfloat16 if amp_mode == "bf16" else (torch.float16 if amp_mode == "fp16" else None)
     scaler = torch.amp.GradScaler("cuda", enabled=(amp_mode == "fp16" and device.type == "cuda"))
-    print(f"Device={device} | amp={amp_mode} (requested={args.amp})", flush=True)
+    print(f"Device={device} | amp={amp_mode} (requested={args.amp}) | pass1_prob={args.pass1_prob:.2f}", flush=True)
 
     start_epoch = 0
+    resume_batch = 0
     global_step = 0
     best_val_mae = float("inf")
     last_ckpt = args.out_dir / "last.pt"
@@ -191,16 +217,30 @@ def main() -> None:
         if scaler.is_enabled() and ckpt.get("scaler"):
             scaler.load_state_dict(ckpt["scaler"])
         _restore_rng_state(ckpt.get("rng_state", {}))
-        start_epoch = int(ckpt["epoch"]) + (0 if ckpt.get("mid_epoch", False) else 1)
+        is_mid = bool(ckpt.get("mid_epoch", False))
+        start_epoch = int(ckpt["epoch"]) + (0 if is_mid else 1)
+        resume_batch = int(ckpt.get("resume_batch", 0)) if is_mid else 0
         global_step = int(ckpt.get("global_step", 0))
         best_val_mae = float(ckpt.get("best_val_mae", float("inf")))
         print(
-            f"Resumed cleanly at epoch {start_epoch}, step {global_step} "
+            f"Resumed cleanly at epoch {start_epoch} (batch {resume_batch}), step {global_step} "
             f"(best_val_mae={best_val_mae:.3f}px, model_finite={_all_finite(model)}, ema_finite={_all_finite(ema_model)})",
             flush=True,
         )
+    elif args.init_weights is not None:
+        if not args.init_weights.exists():
+            raise FileNotFoundError(f"--init-weights checkpoint not found: {args.init_weights}")
+        init_ckpt = torch.load(args.init_weights, map_location="cpu", weights_only=False)
+        state = init_ckpt.get("ema_model", init_ckpt["model"])
+        model.load_state_dict(state, strict=True)
+        ema_model.load_state_dict(state, strict=True)
+        print(
+            f"Warm-started model & EMA weights from {args.init_weights} "
+            f"(fresh optimizer/schedule; model_finite={_all_finite(model)})",
+            flush=True,
+        )
 
-    # Graceful SLURM wall-time signal handler (--signal=B:USR1@300)
+    # Graceful SLURM wall-time signal handler (--signal=B:USR1@300 forwarded via bash trap)
     stop_requested = {"flag": False}
 
     def _handle_sigusr1(signum, _frame):
@@ -210,11 +250,13 @@ def main() -> None:
     if hasattr(signal, "SIGUSR1"):
         signal.signal(signal.SIGUSR1, _handle_sigusr1)
 
-    def _save_state(path: Path, ep: int, mid_epoch: bool = False) -> None:
+    def _save_state(path: Path, ep: int, mid_epoch: bool = False, next_batch: int = 0) -> None:
+        tmp_path = path.with_suffix(".pt.tmp")
         torch.save(
             {
                 "epoch": ep,
                 "mid_epoch": mid_epoch,
+                "resume_batch": int(next_batch) if mid_epoch else 0,
                 "global_step": global_step,
                 "model": model.state_dict(),
                 "ema_model": ema_model.state_dict(),
@@ -227,125 +269,170 @@ def main() -> None:
                 "img_width": args.img_width,
                 "img_height": args.img_height,
             },
-            path,
+            tmp_path,
         )
+        os.replace(tmp_path, path)
 
-    for epoch in range(start_epoch, args.epochs):
-        model.train()
-        tr_loss, tr_mae, tr_yce, tr_inst, tr_cens, steps = 0.0, 0.0, 0.0, 0.0, 0.0, 0
-        optimizer.zero_grad(set_to_none=True)
+    try:
+        for epoch in range(start_epoch, args.epochs):
+            model.train()
+            tr_loss, tr_mae, tr_yce, tr_inst, tr_cens = 0.0, 0.0, 0.0, 0.0, 0.0
+            steps, arm_steps = 0, 0
+            optimizer.zero_grad(set_to_none=True)
 
-        for b_idx, batch in enumerate(train_loader):
-            batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype is not None)):
-                out = model(batch["panel_input"], batch["swatch_rgb"], batch["has_swatch"])
-            # Compute all losses strictly in FP32 to prevent fp16 underflow/overflow
-            with torch.amp.autocast(device_type=device.type, enabled=False):
-                loss, m = criterion(out, batch)
-
-            if not torch.isfinite(loss):
-                n_restored = _restore_nonfinite_buffers(model, ema_model)
-                print(
-                    f"[WARN] Non-finite loss at epoch {epoch+1} batch {b_idx}; skipping batch "
-                    f"(restored {n_restored} BN buffer(s)).",
-                    flush=True,
-                )
-                # Explicitly release the forward autograd graph before the next batch so
-                # two forward graphs never coexist in VRAM on an 11 GB GPU!
-                del out, loss, m, batch
-                optimizer.zero_grad(set_to_none=True)
-                if device.type == "cuda":
-                    torch.cuda.empty_cache()
-                continue
-
-            scaled_loss = loss / float(args.grad_accum)
-            scaler.scale(scaled_loss).backward()
-            del out, loss, scaled_loss, batch
-
-            if (b_idx + 1) % args.grad_accum == 0 or (b_idx + 1) == len(train_loader):
-                if scaler.is_enabled():
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    scale_before = scaler.get_scale()
-                    scaler.step(optimizer)
-                    scaler.update()
-                    did_step = scaler.get_scale() >= scale_before
-                else:
-                    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    if torch.isfinite(grad_norm):
-                        optimizer.step()
-                        did_step = True
-                    else:
-                        print(f"[WARN] Non-finite grad_norm at epoch {epoch+1} batch {b_idx}; skipping step.", flush=True)
-                        did_step = False
-                optimizer.zero_grad(set_to_none=True)
-                if did_step:
-                    scheduler.step()
-                    _update_ema(ema_model, model, decay=0.995)
-                    global_step += 1
-
-            tr_loss += m["loss"]
-            tr_mae += m["y_mae_px"]
-            tr_yce += m["l_y_ce"]
-            tr_inst += m["l_inst"]
-            tr_cens += m["l_cens"]
-            steps += 1
-
-            if (b_idx + 1) % 500 == 0:
-                cur_lr = optimizer.param_groups[0]["lr"]
-                cur_sc = scaler.get_scale() if scaler.is_enabled() else 1.0
-                print(
-                    f"  [Ep {epoch+1:03d} | {b_idx+1}/{len(train_loader)}] "
-                    f"loss={tr_loss/steps:.3f} yCE={tr_yce/steps:.2f} inst={tr_inst/steps:.2f} "
-                    f"yMAE={tr_mae/steps:.2f}px lr={cur_lr:.2e} scale={cur_sc:.0f}",
-                    flush=True,
-                )
-
-            if stop_requested["flag"]:
-                if _all_finite(model) and _all_finite(ema_model):
-                    _save_state(last_ckpt, epoch, mid_epoch=True)
-                else:
-                    print("[WARN] Non-finite weights/buffers at SIGUSR1; refusing to overwrite last.pt.", flush=True)
-                sys.exit(0)
-
-        # Evaluate EMA model strictly in FP32 to prevent fp16 activation overflow during val
-        ema_model.eval()
-        va_loss, va_mae, va_steps, va_nonfinite = 0.0, 0.0, 0, 0
-        with torch.no_grad():
-            for vb_idx, batch in enumerate(val_loader):
+            skip_until = resume_batch if epoch == start_epoch else 0
+            for b_idx, batch in enumerate(train_loader):
+                if b_idx < skip_until:
+                    continue
                 batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=(amp_dtype is not None)):
+                    out = model(batch["panel_input"], batch["swatch_rgb"], batch["has_swatch"])
+                # Compute all losses strictly in FP32 to prevent fp16 underflow/overflow
                 with torch.amp.autocast(device_type=device.type, enabled=False):
-                    out = ema_model(batch["panel_input"].float(), batch["swatch_rgb"].float(), batch["has_swatch"].float())
-                    _, m = criterion(out, batch)
-                if not (np.isfinite(m["loss"]) and np.isfinite(m["y_mae_px"])):
-                    va_nonfinite += 1
-                    if va_nonfinite == 1:
-                        print(
-                            f"[WARN] Non-finite val batch {vb_idx} at epoch {epoch+1} "
-                            f"(ema_finite={_all_finite(ema_model)}, model_finite={_all_finite(model)})",
-                            flush=True,
-                        )
-                va_loss += m["loss"]
-                va_mae += m["y_mae_px"]
-                va_steps += 1
+                    loss, m = criterion(out, batch)
 
-        va_mae /= max(va_steps, 1)
-        n_st = max(steps, 1)
-        print(
-            f"Epoch {epoch+1:03d}/{args.epochs} | "
-            f"loss={tr_loss/n_st:.3f} (yCE={tr_yce/n_st:.2f} inst={tr_inst/n_st:.2f} cens={tr_cens/n_st:.3f}) "
-            f"train_yMAE={tr_mae/n_st:.2f}px | "
-            f"ema_val_loss={va_loss/max(va_steps,1):.3f} ema_val_yMAE={va_mae:.2f}px",
-            flush=True,
-        )
+                if not torch.isfinite(loss):
+                    n_restored = _restore_nonfinite_buffers(model, ema_model)
+                    print(
+                        f"[WARN] Non-finite loss at epoch {epoch+1} batch {b_idx}; skipping batch "
+                        f"(restored {n_restored} BN buffer(s)).",
+                        flush=True,
+                    )
+                    del out, loss, m, batch
+                    optimizer.zero_grad(set_to_none=True)
+                    if device.type == "cuda":
+                        torch.cuda.empty_cache()
+                    continue
 
-        if np.isfinite(va_mae) and _all_finite(model) and _all_finite(ema_model):
-            if va_mae < best_val_mae:
-                best_val_mae = va_mae
-                _save_state(args.out_dir / "best.pt", epoch, mid_epoch=False)
-            _save_state(last_ckpt, epoch, mid_epoch=False)
-        else:
-            print(f"[WARN] Non-finite ema_val_yMAE or model state at epoch {epoch+1}; skipping checkpoint overwrite.", flush=True)
+                scaled_loss = loss / float(args.grad_accum)
+                scaler.scale(scaled_loss).backward()
+                del out, loss, scaled_loss, batch
+
+                if (b_idx + 1) % args.grad_accum == 0 or (b_idx + 1) == len(train_loader):
+                    if scaler.is_enabled():
+                        scaler.unscale_(optimizer)
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                        scale_before = scaler.get_scale()
+                        scaler.step(optimizer)
+                        scaler.update()
+                        did_step = scaler.get_scale() >= scale_before
+                    else:
+                        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                        if torch.isfinite(grad_norm):
+                            optimizer.step()
+                            did_step = True
+                        else:
+                            print(f"[WARN] Non-finite grad_norm at epoch {epoch+1} batch {b_idx}; skipping step.", flush=True)
+                            did_step = False
+                    optimizer.zero_grad(set_to_none=True)
+                    if did_step:
+                        scheduler.step()
+                        _update_ema(ema_model, model, decay=0.995)
+                        global_step += 1
+
+                tr_loss += m["loss"]
+                tr_inst += m["l_inst"]
+                steps += 1
+                if m.get("has_arm_samples", 1.0) > 0.5 and np.isfinite(m["y_mae_px"]):
+                    tr_mae += m["y_mae_px"]
+                    tr_yce += m["l_y_ce"]
+                    tr_cens += m["l_cens"]
+                    arm_steps += 1
+
+                if (b_idx + 1) % 500 == 0:
+                    cur_lr = optimizer.param_groups[0]["lr"]
+                    cur_sc = scaler.get_scale() if scaler.is_enabled() else 1.0
+                    a_st = max(arm_steps, 1)
+                    print(
+                        f"  [Ep {epoch+1:03d} | {b_idx+1}/{len(train_loader)}] "
+                        f"loss={tr_loss/max(steps,1):.3f} yCE={tr_yce/a_st:.2f} inst={tr_inst/max(steps,1):.2f} "
+                        f"cens={tr_cens/a_st:.2f} yMAE={tr_mae/a_st:.2f}px lr={cur_lr:.2e} scale={cur_sc:.0f}",
+                        flush=True,
+                    )
+
+                if stop_requested["flag"]:
+                    if _all_finite(model) and _all_finite(ema_model):
+                        _save_state(last_ckpt, epoch, mid_epoch=True, next_batch=b_idx + 1)
+                    else:
+                        print("[WARN] Non-finite weights/buffers at SIGUSR1; refusing to overwrite last.pt.", flush=True)
+                    sys.exit(0)
+
+            # Evaluate EMA model strictly in FP32 across ALL 3 real inference modes:
+            # (1) swatch-only (+ censoring keypoint P/R/F1), (2) seed-only, (3) Pass-1 (0, 0) discovery
+            ema_model.eval()
+            va_sw_loss, va_sw_mae, va_sw_steps = 0.0, 0.0, 0
+            c_tp, c_fp, c_fn = 0, 0, 0
+            with torch.no_grad():
+                for vb_idx, batch in enumerate(val_swatch_loader):
+                    batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+                    with torch.amp.autocast(device_type=device.type, enabled=False):
+                        out = ema_model(batch["panel_input"].float(), batch["swatch_rgb"].float(), batch["has_swatch"].float())
+                        _, m = criterion(out, batch)
+                        tp, fp, fn = censor_keypoint_prf1(out["censor_hm_logits"], batch["censor_hm"])
+                        c_tp += tp
+                        c_fp += fp
+                        c_fn += fn
+                    if not (np.isfinite(m["loss"]) and np.isfinite(m["y_mae_px"])):
+                        print(f"[WARN] Non-finite swatch val batch {vb_idx} at epoch {epoch+1}", flush=True)
+                    va_sw_loss += m["loss"]
+                    va_sw_mae += m["y_mae_px"]
+                    va_sw_steps += 1
+                    del out, batch
+
+            va_sd_mae, va_sd_steps = 0.0, 0
+            with torch.no_grad():
+                for batch in val_seed_loader:
+                    batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+                    with torch.amp.autocast(device_type=device.type, enabled=False):
+                        out = ema_model(batch["panel_input"].float(), batch["swatch_rgb"].float(), batch["has_swatch"].float())
+                        _, m = criterion(out, batch)
+                    va_sd_mae += m["y_mae_px"]
+                    va_sd_steps += 1
+                    del out, batch
+
+            va_p1_inst, va_p1_aux, va_p1_steps = 0.0, 0.0, 0
+            with torch.no_grad():
+                for batch in val_pass1_loader:
+                    batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+                    with torch.amp.autocast(device_type=device.type, enabled=False):
+                        out = ema_model(batch["panel_input"].float(), batch["swatch_rgb"].float(), batch["has_swatch"].float())
+                        _, m = criterion(out, batch)
+                    va_p1_inst += m["l_inst"]
+                    va_p1_aux += m["l_aux"]
+                    va_p1_steps += 1
+                    del out, batch
+
+            va_sw_mae /= max(va_sw_steps, 1)
+            va_sd_mae /= max(va_sd_steps, 1)
+            va_p1_inst /= max(va_p1_steps, 1)
+            va_p1_aux /= max(va_p1_steps, 1)
+            c_prec = c_tp / max(1, c_tp + c_fp)
+            c_rec = c_tp / max(1, c_tp + c_fn)
+            c_f1 = (2.0 * c_prec * c_rec) / max(1e-8, c_prec + c_rec)
+
+            n_st = max(steps, 1)
+            a_st = max(arm_steps, 1)
+            score_mae = 0.5 * (va_sw_mae + va_sd_mae)
+            print(
+                f"Epoch {epoch+1:03d}/{args.epochs} | "
+                f"loss={tr_loss/n_st:.3f} (yCE={tr_yce/a_st:.2f} inst={tr_inst/n_st:.2f} cens={tr_cens/a_st:.2f}) "
+                f"train_yMAE={tr_mae/a_st:.2f}px | "
+                f"ema_val_loss={va_sw_loss/max(va_sw_steps,1):.3f} "
+                f"val_swatch_yMAE={va_sw_mae:.2f}px val_seed_yMAE={va_sd_mae:.2f}px "
+                f"val_cens_F1={c_f1:.3f} (P={c_prec:.2f} R={c_rec:.2f}) "
+                f"val_p1_inst={va_p1_inst:.3f} val_p1_aux={va_p1_aux:.3f}",
+                flush=True,
+            )
+
+            if np.isfinite(score_mae) and _all_finite(model) and _all_finite(ema_model):
+                if score_mae < best_val_mae:
+                    best_val_mae = score_mae
+                    _save_state(args.out_dir / "best.pt", epoch, mid_epoch=False)
+                _save_state(last_ckpt, epoch, mid_epoch=False)
+            else:
+                print(f"[WARN] Non-finite val metric or model state at epoch {epoch+1}; skipping checkpoint overwrite.", flush=True)
+    finally:
+        index.close()
 
 
 if __name__ == "__main__":

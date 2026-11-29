@@ -28,9 +28,25 @@ export HF_HUB_OFFLINE=1
 echo "Starting Stage 1 (Layout & Major Tick-Spine Detector) on $(hostname)"
 nvidia-smi
 
-# Unpack YOLO dataset from .tar shards onto fast node-local scratch ($TMPDIR)
+# Unpack YOLO dataset from .tar shards onto fast node-local scratch ($TMPDIR) and always clean up on exit
 LOCAL_DATA="${TMPDIR:-/tmp}/kmdig_s1_${SLURM_JOB_ID}"
 mkdir -p "${LOCAL_DATA}"
+cleanup_scratch() {
+    rm -rf "${LOCAL_DATA}" 2>/dev/null || true
+}
+trap cleanup_scratch EXIT
+
+# Forward SLURM --signal=B:USR1@300 cleanly to the Python training process!
+PY_PID=""
+_forward_usr1() {
+    echo "[SLURM trap] Forwarding SIGUSR1 to Python PID ${PY_PID}..."
+    if [ -n "${PY_PID}" ]; then
+        kill -USR1 "${PY_PID}" 2>/dev/null || true
+        wait "${PY_PID}"
+        exit $?
+    fi
+}
+trap _forward_usr1 USR1
 
 python -m kmdigitize.ml.stage1_layout.train \
     --data-root "/user/work/${USER}/KMDigitize/data/synth_v2/shards" \
@@ -41,4 +57,6 @@ python -m kmdigitize.ml.stage1_layout.train \
     --img-size 1024 \
     --batch-size 8 \
     --workers "${SLURM_CPUS_PER_TASK}" \
-    --resume auto
+    --resume auto &
+PY_PID=$!
+wait "${PY_PID}"

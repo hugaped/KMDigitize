@@ -2,13 +2,57 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import numpy as np
 from PIL import Image
 
+from kmdigitize.data_gen.degradations import _apply_rotation_sync, _rotate_point
 from kmdigitize.data_gen.sharding import ShardedSampleIndex
+from kmdigitize.schema import BBox
+
+
+def _unexpand_rotated_bbox(
+    rot_box: BBox,
+    orig_angle_deg: float,
+    img_w: int,
+    img_h: int,
+    deskew_cx: float,
+    deskew_cy: float,
+    old_cx: float,
+    old_cy: float,
+    new_w: int,
+    new_h: int,
+) -> BBox:
+    """Invert the AABB expansion caused by rotating an axis-aligned box by orig_angle_deg.
+
+    If an axis-aligned box of size (W_p, H_p) was rotated by angle_deg, its AABB had size
+    (W_r, H_r) = (c*W_p + s*H_p, s*W_p + c*H_p). For |angle| <= 15 deg, c^2 - s^2 > 0 so
+    we recover exact (W_p, H_p) and rotate the box center back by -orig_angle_deg.
+    """
+    bcx = 0.5 * (rot_box.x1 + rot_box.x2)
+    bcy = 0.5 * (rot_box.y1 + rot_box.y2)
+    ncx, ncy = _rotate_point(bcx, bcy, old_cx, old_cy, -orig_angle_deg, deskew_cx, deskew_cy)
+
+    wr = max(2.0, rot_box.x2 - rot_box.x1)
+    hr = max(2.0, rot_box.y2 - rot_box.y1)
+    rad = abs(math.radians(orig_angle_deg))
+    c, s = math.cos(rad), math.sin(rad)
+    det = c * c - s * s
+    if det > 0.2:
+        wp = max(4.0, (wr * c - hr * s) / det)
+        hp = max(4.0, (hr * c - wr * s) / det)
+    else:
+        wp, hp = wr, hr
+
+    return BBox(
+        x1=float(np.clip(ncx - 0.5 * wp, 0.0, new_w)),
+        y1=float(np.clip(ncy - 0.5 * hp, 0.0, new_h)),
+        x2=float(np.clip(ncx + 0.5 * wp, 0.0, new_w)),
+        y2=float(np.clip(ncy + 0.5 * hp, 0.0, new_h)),
+    )
 
 
 def _anisotropic_crop(
@@ -37,8 +81,15 @@ def build_column_targets_from_steps(
     steps_px_panel: list[tuple[float, float]],
     out_w: int,
     out_h: int,
+    residual_deg: float = 0.0,
+    aniso_yx_ratio: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Convert exact panel-space (x, y) step vertices into continuous column targets."""
+    """Convert exact panel-space (x, y) step vertices into continuous column targets.
+
+    If a tiny residual tilt ``residual_deg`` (PIL CCW sign) remains after deskewing,
+    horizontal plateaus slope by ``-tan(residual_deg) * (sy / sx)`` in anisotropic
+    panel coordinates so ``y_col`` stays aligned with the drawn curve and ``arm_mask``.
+    """
     y_col = np.zeros(out_w, dtype=np.float32)
     exist_col = np.zeros(out_w, dtype=np.float32)
     drop_col = np.zeros(out_w, dtype=np.float32)
@@ -52,11 +103,13 @@ def build_column_targets_from_steps(
 
     xs = np.array([p[0] for p in pts], dtype=np.float64)
     ys = np.array([p[1] for p in pts], dtype=np.float64)
+    slope_yx = -math.tan(math.radians(residual_deg)) * float(aniso_yx_ratio) if abs(residual_deg) > 1e-4 else 0.0
 
     for col in range(x_min, x_max + 1):
         idx = int(np.searchsorted(xs, float(col), side="right")) - 1
         idx = max(0, min(idx, len(ys) - 1))
-        y_col[col] = float(np.clip(ys[idx], 0.0, out_h - 1.0))
+        y_val = ys[idx] + slope_yx * (float(col) - xs[idx])
+        y_col[col] = float(np.clip(y_val, 0.0, out_h - 1.0))
         exist_col[col] = 1.0
 
     grid_x = np.arange(out_w, dtype=np.float32)
@@ -100,7 +153,16 @@ def render_censor_targets(
 
 
 class KMCurveDataset:
-    """Dataset reading .tar shards OR loose folders with anisotropic (W, H) full-fill crops."""
+    """Dataset reading .tar shards OR loose folders with deskewed anisotropic (W, H) panel crops.
+
+    Fixes applied in v3.1:
+    - C1: Deskews rotated samples by ``-meta.degradation.rotation_deg`` (with optional tiny
+      ``±0.35°`` training residual tilt + slope-aware ``y_col``) so ``y_col`` matches ``arm_mask``
+      and Stage 1->3 inference geometry.
+    - C2: Dedicated Pass-1 swatch-free discovery training batches ``(has_swatch=0, seed_map=0)``
+      with ``is_pass1=1.0``, plus unbiased multi-arm deterministic evaluation modes
+      (``eval_mode`` in ``{"swatch_only", "seed_only", "pass1"}``).
+    """
 
     def __init__(
         self,
@@ -110,7 +172,10 @@ class KMCurveDataset:
         img_height: int = 512,
         swatch_size: tuple[int, int] = (32, 64),
         is_train: bool = True,
-        swatch_dropout_prob: float = 0.45,
+        swatch_dropout_prob: float = 0.35,
+        pass1_prob: float = 0.20,
+        residual_tilt_deg: float = 0.35,
+        eval_mode: Literal["swatch_only", "seed_only", "pass1"] = "swatch_only",
     ) -> None:
         self.index = index
         self.indices = indices if indices is not None else list(range(len(index)))
@@ -119,6 +184,9 @@ class KMCurveDataset:
         self.swatch_h, self.swatch_w = swatch_size
         self.is_train = is_train
         self.swatch_dropout_prob = swatch_dropout_prob
+        self.pass1_prob = pass1_prob
+        self.residual_tilt_deg = residual_tilt_deg
+        self.eval_mode = eval_mode
         self.rng = np.random.default_rng(12345)
 
     def __len__(self) -> int:
@@ -127,7 +195,46 @@ class KMCurveDataset:
     def __getitem__(self, pos: int) -> dict[str, Any]:
         img, meta, arm_masks, _censor_kps, nuis = self.index.load(self.indices[pos])
 
-        arm_idx = int(self.rng.integers(0, len(meta.arms))) if self.is_train else 0
+        # C1: Deskew rotated samples so Stage 3 trains on aligned horizontal plateaus matching Stage 1 deskew.
+        rot_deg = float(getattr(meta.degradation, "rotation_deg", 0.0) or 0.0)
+        residual_deg = 0.0
+        if self.is_train and self.residual_tilt_deg > 0.0 and self.rng.random() < 0.25:
+            residual_deg = float(self.rng.uniform(-self.residual_tilt_deg, self.residual_tilt_deg))
+
+        net_rot = -rot_deg + residual_deg
+        if abs(net_rot) > 0.05:
+            orig_w, orig_h = img.size
+            orig_panel = meta.layout.plot_panel
+            orig_swatches = [a.legend_swatch_box for a in meta.arms]
+            img, arm_masks, nuis_opt, meta = _apply_rotation_sync(img, arm_masks, nuis, meta, net_rot)
+            nuis = nuis_opt if nuis_opt is not None else np.zeros((img.height, img.width), dtype=np.uint8)
+            new_w, new_h = img.size
+            # Recover tight deskewed plot_panel and swatch boxes if we inverted a stored rotation
+            if abs(rot_deg) > 0.05:
+                tight_p = _unexpand_rotated_bbox(
+                    orig_panel, rot_deg, orig_w, orig_h,
+                    new_w / 2.0, new_h / 2.0, orig_w / 2.0, orig_h / 2.0, new_w, new_h,
+                )
+                # Ensure all deskewed curve vertices remain inside the tight panel box
+                all_xs = [px for a in meta.arms for px, _ in a.steps_px]
+                all_ys = [py for a in meta.arms for _, py in a.steps_px]
+                if all_xs and all_ys:
+                    tight_p = BBox(
+                        x1=max(0.0, min(tight_p.x1, min(all_xs) - 2.0)),
+                        y1=max(0.0, min(tight_p.y1, min(all_ys) - 2.0)),
+                        x2=min(float(new_w), max(tight_p.x2, max(all_xs) + 2.0)),
+                        y2=min(float(new_h), max(tight_p.y2, max(all_ys) + 2.0)),
+                    )
+                meta.layout.plot_panel = tight_p
+                for arm_i, orig_sb in enumerate(orig_swatches):
+                    if orig_sb is not None:
+                        meta.arms[arm_i].legend_swatch_box = _unexpand_rotated_bbox(
+                            orig_sb, rot_deg, orig_w, orig_h,
+                            new_w / 2.0, new_h / 2.0, orig_w / 2.0, orig_h / 2.0, new_w, new_h,
+                        )
+
+        # C2: Deterministic multi-arm cycling during validation (eliminates arm-0 bias!)
+        arm_idx = int(self.rng.integers(0, len(meta.arms))) if self.is_train else (pos % len(meta.arms))
         arm = meta.arms[arm_idx]
 
         p = meta.layout.plot_panel
@@ -144,7 +251,7 @@ class KMCurveDataset:
             img, crop_box, self.img_w, self.img_h, resample=Image.Resampling.BILINEAR
         )
         arm_m_img, _, _, _, _ = _anisotropic_crop(
-            Image.fromarray(arm_masks[arm_idx] * 255, mode="L"),
+            Image.fromarray((arm_masks[arm_idx] > 0).astype(np.uint8) * 255, mode="L"),
             crop_box, self.img_w, self.img_h, resample=Image.Resampling.NEAREST,
         )
         all_m = (np.max(arm_masks, axis=0) > 0).astype(np.uint8) * 255
@@ -176,14 +283,44 @@ class KMCurveDataset:
         steps_panel = [to_panel(px, py) for px, py in arm.steps_px]
         cens_panel = [(*to_panel(cp.px_x, cp.px_y), cp.n_censor) for cp in arm.censoring]
 
-        y_col, exist_col, drop_col = build_column_targets_from_steps(steps_panel, self.img_w, self.img_h)
+        y_col, exist_col, drop_col = build_column_targets_from_steps(
+            steps_panel,
+            self.img_w,
+            self.img_h,
+            residual_deg=residual_deg,
+            aniso_yx_ratio=(sy / max(sx, 1e-6)),
+        )
         cens_hm, cens_dens = render_censor_targets(cens_panel, self.img_w, self.img_h)
 
-        # Dual-mode conditioning: legend swatch OR swatch-free spatial seed
-        use_swatch = (
-            arm.legend_swatch_box is not None
-            and (not self.is_train or self.rng.random() > self.swatch_dropout_prob)
-        )
+        # C2: Prompt conditioning covering ALL real inference modes:
+        #   1) Pass-1 discovery: (has_swatch=0, seed_map=0, is_pass1=1)
+        #   2) Swatch-only:      (has_swatch=1, seed_map=0, is_pass1=0)
+        #   3) Seed-only:        (has_swatch=0, seed_map=1, is_pass1=0)
+        #   4) Swatch + seed:    (has_swatch=1, seed_map=1, is_pass1=0)
+        is_pass1 = False
+        use_swatch = False
+        use_seed = False
+
+        if self.is_train:
+            if self.rng.random() < self.pass1_prob:
+                is_pass1 = True
+            elif arm.legend_swatch_box is not None and self.rng.random() > self.swatch_dropout_prob:
+                use_swatch = True
+                # Mostly swatch-only (70%), occasionally swatch+seed (30%) for interactive user clicks
+                use_seed = bool(self.rng.random() < 0.30)
+            else:
+                use_seed = True
+        else:
+            if self.eval_mode == "pass1":
+                is_pass1 = True
+            elif self.eval_mode == "seed_only":
+                use_seed = True
+            else:  # "swatch_only": strict zero-seed when swatch exists; seed fallback only on swatch-free figures
+                if arm.legend_swatch_box is not None:
+                    use_swatch = True
+                else:
+                    use_seed = True
+
         if use_swatch and arm.legend_swatch_box is not None:
             sb = arm.legend_swatch_box
             sw_crop = img.crop(
@@ -201,8 +338,12 @@ class KMCurveDataset:
             has_swatch = 0.0
 
         seed_map = np.zeros((1, self.img_h, self.img_w), dtype=np.float32)
-        if steps_panel and (not use_swatch or self.rng.random() < 0.5):
-            seed_idx = int(self.rng.integers(max(0, len(steps_panel) // 3), len(steps_panel)))
+        if use_seed and steps_panel:
+            if self.is_train:
+                seed_idx = int(self.rng.integers(max(0, len(steps_panel) // 3), len(steps_panel)))
+            else:
+                # Deterministic mid-right seed during validation (reproducible across epochs!)
+                seed_idx = min(len(steps_panel) - 1, max(0, (2 * len(steps_panel)) // 3))
             seed_x, seed_y = steps_panel[seed_idx]
             sm, _ = render_censor_targets([(seed_x, seed_y, 1)], self.img_w, self.img_h, sigma=5.0)
             seed_map[0] = sm
@@ -214,6 +355,7 @@ class KMCurveDataset:
             "panel_input": panel_input,                                               # (4, H, W)
             "swatch_rgb": swatch_arr,                                                 # (3, 32, 64)
             "has_swatch": np.float32(has_swatch),
+            "is_pass1": np.float32(1.0 if is_pass1 else 0.0),
             "is_cuminc": np.float32(1.0 if meta.curve_type == "cuminc" else 0.0),
             "arm_mask": (np.asarray(arm_m_img, dtype=np.float32) > 127.0).astype(np.float32)[None],      # (1, H, W)
             "inst_map": inst_map,                                                     # (H, W) int64

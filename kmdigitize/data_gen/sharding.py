@@ -6,10 +6,12 @@ so 200,000 samples occupy only 200 files/inodes and stage cleanly to node-local 
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import io
+import os
 import tarfile
 from pathlib import Path
-from typing import Optional
+from typing import BinaryIO, Optional
 
 import numpy as np
 from PIL import Image
@@ -59,53 +61,143 @@ def write_sample_to_tar(
 
 
 class ShardedSampleIndex:
-    """Unified index supporting BOTH .tar shards and loose sample directories transparently."""
+    """Unified index supporting BOTH .tar shards and loose sample directories transparently.
 
-    def __init__(self, data_root: Path, exclude_engines: Optional[set[str]] = None) -> None:
+    Uses compact ``(offset_data, size)`` byte spans + a fork-safe LRU file-handle cache
+    (max ``max_open_tars`` open handles per worker) so DataLoader workers never duplicate
+    ``TarInfo`` tables in RAM or exhaust ``ulimit -n`` across hundreds of shards.
+    """
+
+    def __init__(
+        self,
+        data_root: Path,
+        exclude_engines: Optional[set[str]] = None,
+        max_open_tars: int = 8,
+    ) -> None:
         self.data_root = Path(data_root)
         self.exclude_engines = exclude_engines or set()
+        self.max_open_tars = max(1, int(max_open_tars))
         # Entries: ("dir", Path) OR ("tar", tar_path, sample_id, img_member_name, json_member_name, npz_member_name)
         self.entries: list[tuple] = []
-        self._tar_handles: dict[Path, tarfile.TarFile] = {}
-        self._tar_member_maps: dict[Path, dict[str, tarfile.TarInfo]] = {}
+        # Parallel compact byte spans for uncompressed tar entries:
+        # (img_off, img_sz, json_off, json_sz, npz_off, npz_sz) or None
+        self._tar_spans: list[Optional[tuple[int, int, int, int, int, int]]] = []
+        self._raw_handles: OrderedDict[Path, BinaryIO] = OrderedDict()
+        self._tar_handles: OrderedDict[Path, tuple[tarfile.TarFile, dict[str, tarfile.TarInfo]]] = OrderedDict()
+        self._handles_pid: int = os.getpid()
         self._scan()
+
+    def _ensure_pid_handles(self) -> None:
+        pid = os.getpid()
+        if pid != self._handles_pid:
+            # After os.fork(), never close parent FDs; simply drop inherited references.
+            self._raw_handles = OrderedDict()
+            self._tar_handles = OrderedDict()
+            self._handles_pid = pid
+
+    def close(self) -> None:
+        self._ensure_pid_handles()
+        for fh in self._raw_handles.values():
+            try:
+                fh.close()
+            except Exception:
+                pass
+        self._raw_handles.clear()
+        for tf, _ in self._tar_handles.values():
+            try:
+                tf.close()
+            except Exception:
+                pass
+        self._tar_handles.clear()
+
+    def __enter__(self) -> "ShardedSampleIndex":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _scan(self) -> None:
         tar_files = sorted(self.data_root.rglob("*.tar"))
-        if tar_files:
-            for tp in tar_files:
-                with tarfile.open(tp, "r") as tf:
-                    names = tf.getnames()
-                    stems = sorted({n[:-5] for n in names if n.endswith(".json")})
-                    name_set = set(names)
-                    for sid in stems:
-                        if f"{sid}.jpg" in name_set and f"{sid}.npz" in name_set:
-                            if self.exclude_engines:
-                                raw_m = tf.extractfile(f"{sid}.json")
-                                if raw_m is not None:
-                                    meta = SampleMetadata.model_validate_json(raw_m.read().decode("utf-8"))
-                                    if meta.engine in self.exclude_engines:
-                                        continue
-                            self.entries.append(("tar", tp, sid, f"{sid}.jpg", f"{sid}.json", f"{sid}.npz"))
-            return
+        for tp in tar_files:
+            # Prefer uncompressed tar direct-offset indexing ("r:"); fall back to auto ("r:*")
+            is_uncompressed = True
+            try:
+                tf = tarfile.open(tp, "r:")
+            except tarfile.ReadError:
+                is_uncompressed = False
+                tf = tarfile.open(tp, "r:*")
+            with tf:
+                members = {m.name: m for m in tf.getmembers()}
+                stems = sorted({n[:-5] for n in members if n.endswith(".json")})
+                for sid in stems:
+                    img_n, json_n, npz_n = f"{sid}.jpg", f"{sid}.json", f"{sid}.npz"
+                    if img_n not in members or npz_n not in members:
+                        continue
+                    if self.exclude_engines:
+                        raw_m = tf.extractfile(members[json_n])
+                        if raw_m is not None:
+                            meta = SampleMetadata.model_validate_json(raw_m.read().decode("utf-8"))
+                            if meta.engine in self.exclude_engines:
+                                continue
+                    self.entries.append(("tar", tp, sid, img_n, json_n, npz_n))
+                    if is_uncompressed:
+                        mi, mj, mn = members[img_n], members[json_n], members[npz_n]
+                        self._tar_spans.append(
+                            (mi.offset_data, mi.size, mj.offset_data, mj.size, mn.offset_data, mn.size)
+                        )
+                    else:
+                        self._tar_spans.append(None)
 
-        # Fallback: loose sample directories containing meta.json
+        # Also scan any loose sample directories containing meta.json (never silently skip them!)
         for mp in sorted(self.data_root.rglob("meta.json")):
             if self.exclude_engines:
                 meta = SampleMetadata.model_validate_json(mp.read_text(encoding="utf-8"))
                 if meta.engine in self.exclude_engines:
                     continue
             self.entries.append(("dir", mp.parent))
+            self._tar_spans.append(None)
 
     def __len__(self) -> int:
         return len(self.entries)
 
+    def _get_raw_handle(self, tp: Path) -> BinaryIO:
+        self._ensure_pid_handles()
+        fh = self._raw_handles.get(tp)
+        if fh is not None:
+            self._raw_handles.move_to_end(tp)
+            return fh
+        while len(self._raw_handles) >= self.max_open_tars:
+            _, old_fh = self._raw_handles.popitem(last=False)
+            try:
+                old_fh.close()
+            except Exception:
+                pass
+        fh = open(tp, "rb")
+        self._raw_handles[tp] = fh
+        return fh
+
     def _get_tar(self, tp: Path) -> tuple[tarfile.TarFile, dict[str, tarfile.TarInfo]]:
-        if tp not in self._tar_handles:
-            tf = tarfile.open(tp, "r")
-            self._tar_handles[tp] = tf
-            self._tar_member_maps[tp] = {m.name: m for m in tf.getmembers()}
-        return self._tar_handles[tp], self._tar_member_maps[tp]
+        self._ensure_pid_handles()
+        hit = self._tar_handles.get(tp)
+        if hit is not None:
+            self._tar_handles.move_to_end(tp)
+            return hit
+        while len(self._tar_handles) >= self.max_open_tars:
+            _, (old_tf, _) = self._tar_handles.popitem(last=False)
+            try:
+                old_tf.close()
+            except Exception:
+                pass
+        tf = tarfile.open(tp, "r:*")
+        mmap = {m.name: m for m in tf.getmembers()}
+        self._tar_handles[tp] = (tf, mmap)
+        return tf, mmap
 
     def load(
         self, idx: int
@@ -114,10 +206,21 @@ class ShardedSampleIndex:
         entry = self.entries[idx]
         if entry[0] == "tar":
             _, tp, _, img_n, json_n, npz_n = entry
-            tf, mmap = self._get_tar(tp)
-            img_raw = tf.extractfile(mmap[img_n]).read()  # type: ignore[union-attr]
-            json_raw = tf.extractfile(mmap[json_n]).read()  # type: ignore[union-attr]
-            npz_raw = tf.extractfile(mmap[npz_n]).read()  # type: ignore[union-attr]
+            span = self._tar_spans[idx]
+            if span is not None:
+                img_off, img_sz, json_off, json_sz, npz_off, npz_sz = span
+                fh = self._get_raw_handle(tp)
+                fh.seek(img_off)
+                img_raw = fh.read(img_sz)
+                fh.seek(json_off)
+                json_raw = fh.read(json_sz)
+                fh.seek(npz_off)
+                npz_raw = fh.read(npz_sz)
+            else:
+                tf, mmap = self._get_tar(tp)
+                img_raw = tf.extractfile(mmap[img_n]).read()  # type: ignore[union-attr]
+                json_raw = tf.extractfile(mmap[json_n]).read()  # type: ignore[union-attr]
+                npz_raw = tf.extractfile(mmap[npz_n]).read()  # type: ignore[union-attr]
 
             img = Image.open(io.BytesIO(img_raw)).convert("RGB")
             meta = SampleMetadata.model_validate_json(json_raw.decode("utf-8"))

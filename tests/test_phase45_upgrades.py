@@ -393,3 +393,88 @@ def test_v16_risk_table_interleaved_events_redacted_and_decimal_rejection() -> N
     assert parsed.interval_events_matrix == [[4, 5, 18]]
     assert any("privacy-redacted" in w for w in parsed.warnings)
     assert any("decimal row" in w for w in parsed.warnings)
+
+
+def test_wave1_deskew_ycol_pass1_modes_and_sharding_lru(tmp_path: Path) -> None:
+    """Verify C1 rotated y_col deskew, C2 Pass-1/multi-mode eval, and ShardedSampleIndex LRU + mixed scan."""
+    from kmdigitize.data_gen.degradations import _apply_rotation_sync
+
+    # Create 3 separate .tar shards (one forcefully rotated by +3.8 deg) + 1 loose sample dir
+    root = tmp_path / "mixed_data"
+    root.mkdir(parents=True, exist_ok=True)
+    for shard_i in range(3):
+        tp = root / f"shard_{shard_i:02d}.tar"
+        with tarfile.open(tp, "w") as tf:
+            img, meta, am, ck, nu = generate_python_sample(
+                f"w1_tar_{shard_i}",
+                rng=np.random.default_rng(1100 + shard_i),
+                out_dir=None,
+                hard_case=False,
+                try_pdf_roundtrip=False,
+            )
+            if shard_i == 0:
+                # Guarantee a strong +3.8 deg rotation to test C1 deskew explicitly
+                img, am, nu_opt, meta = _apply_rotation_sync(img, am, nu, meta, 3.8)
+                nu = nu_opt if nu_opt is not None else np.zeros((img.height, img.width), dtype=np.uint8)
+                meta.degradation.rotation_deg = round(float(meta.degradation.rotation_deg) + 3.8, 3)
+            write_sample_to_tar(tf, meta.sample_id, img, meta, am, ck, nu)
+
+    # Also add 1 loose directory sample so we verify mixed .tar + loose scanning (no silent skip!)
+    generate_python_sample(
+        "w1_loose_0",
+        rng=np.random.default_rng(1200),
+        out_dir=root / "loose" / "w1_loose_0",
+        hard_case=False,
+        try_pdf_roundtrip=False,
+    )
+
+    with ShardedSampleIndex(root, max_open_tars=2) as idx:
+        assert len(idx) == 4  # 3 tar samples + 1 loose sample!
+        # Touch all 3 tar samples; LRU cache must cap open raw handles at max_open_tars=2
+        for i in range(3):
+            idx.load(i)
+        assert len(idx._raw_handles) <= 2
+
+        # C1: Deskewed rotated sample (index 0) must keep y_col aligned to arm_mask (<1.0 px MAE)
+        ds_sw = KMCurveDataset(idx, img_width=512, img_height=256, is_train=False, eval_mode="swatch_only")
+        s0 = ds_sw[0]
+        mask0 = s0["arm_mask"][0] > 0.5
+        yc0, ex0, dc0 = s0["y_col"], s0["exist_col"] > 0.5, s0["drop_col"] > 0.25
+        col_errs = []
+        for x in range(512):
+            if ex0[x] and not dc0[x]:
+                ys = np.where(mask0[:, x])[0]
+                if len(ys) > 0 and (ys.max() - ys.min()) < 8:
+                    col_errs.append(abs(float(yc0[x]) - float(ys.mean())))
+        assert col_errs, "Expected active non-drop columns on rotated sample"
+        assert float(np.mean(col_errs)) < 1.0, f"Rotated deskew y_col MAE too high: {np.mean(col_errs):.3f}px"
+
+        # C2: Validation eval modes (swatch_only must not leak seed when swatch exists; pass1 has zero prompt!)
+        if s0["has_swatch"] > 0.5:
+            assert float(s0["panel_input"][3].max()) == 0.0
+        assert float(s0["is_pass1"]) == 0.0
+
+        ds_sd = KMCurveDataset(idx, img_width=512, img_height=256, is_train=False, eval_mode="seed_only")
+        sd0 = ds_sd[0]
+        assert float(sd0["has_swatch"]) == 0.0
+        assert float(sd0["panel_input"][3].max()) > 0.5
+        assert float(sd0["is_pass1"]) == 0.0
+
+        ds_p1 = KMCurveDataset(idx, img_width=512, img_height=256, is_train=False, eval_mode="pass1")
+        p10 = ds_p1[0]
+        assert float(p10["has_swatch"]) == 0.0
+        assert float(p10["panel_input"][3].max()) == 0.0
+        assert float(p10["is_pass1"]) == 1.0
+
+        # C2: Training mode with pass1_prob=0.5 actually emits Pass-1 samples
+        ds_tr = KMCurveDataset(idx, img_width=512, img_height=256, is_train=True, pass1_prob=0.5)
+        ds_tr.rng = np.random.default_rng(7)
+        saw_p1, saw_arm = False, False
+        for k in range(16):
+            st = ds_tr[k % len(idx)]
+            if st["is_pass1"] > 0.5:
+                assert float(st["has_swatch"]) == 0.0 and float(st["panel_input"][3].max()) == 0.0
+                saw_p1 = True
+            else:
+                saw_arm = True
+        assert saw_p1 and saw_arm
