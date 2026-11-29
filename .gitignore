@@ -4,3 +4,35 @@
 .Ruserdata
 *.jpg
 *.csv
+
+# Python / ML
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+dist/
+build/
+
+# Generated datasets, checkpoints, logs, weights, archives
+data/
+outputs/
+checkpoints/
+weights/
+weights_pretrained/
+logs/
+*.npz
+*.parquet
+*.pt
+*.pth
+*.onnx
+*.tar
+*.tar.gz
+
+# Downloaded real-world benchmark binaries (PDFs/PNGs/JPGs)
+benchmarks/nice_ta/
+benchmarks/pmc_audit/
+benchmarks/pmc_domains/
+benchmarks/pmc_expansion/
+!benchmarks/audit_taxonomy.csv
