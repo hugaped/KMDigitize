@@ -45,6 +45,10 @@ class PairwiseComparisonStats:
     cox_p_value: float
     logrank_chi2: float
     logrank_p_value: float
+    ref_arm_id: int = 0
+    comp_arm_id: int = 1
+    cox_converged: bool = True
+    cox_separated: bool = False
 
 
 def _km_eval_at(times: np.ndarray, values: np.ndarray, t_query: float) -> float:
@@ -69,14 +73,16 @@ def compute_arm_summary(
     ipd_arm: pd.DataFrame,
     landmark_times: Optional[list[float]] = None,
     rmst_tau: Optional[float] = None,
+    start_time: float = 0.0,
 ) -> ArmSummaryStats:
-    """Compute publication-comparable KM summary stats for a single arm."""
+    """Compute publication-comparable KM summary stats for a single arm over [start_time, tau]."""
     times = ipd_arm["time"].to_numpy(dtype=np.float64)
     status = ipd_arm["status"].to_numpy(dtype=np.int32)
     arm_id = int(ipd_arm["arm_id"].iloc[0]) if "arm_id" in ipd_arm.columns else 0
     arm_label = str(ipd_arm["arm_label"].iloc[0]) if "arm_label" in ipd_arm.columns else f"Arm {arm_id}"
 
-    km = fit_kaplan_meier(times, status)
+    t0 = float(start_time)
+    km = fit_kaplan_meier(times, status, start_time=t0)
     kt = km["times"]
     ks = km["survival"]
     klo = km["ci_lower"]
@@ -86,15 +92,19 @@ def compute_arm_summary(
     med_lo = _first_crossing(kt, klo, 0.5)
     med_hi = _first_crossing(kt, khi, 0.5)
 
-    t_max = float(np.max(times)) if len(times) > 0 else 0.0
-    tau = float(rmst_tau) if rmst_tau is not None else t_max
+    t_max = float(np.max(times)) if len(times) > 0 else t0
+    tau = max(t0, float(rmst_tau) if rmst_tau is not None else t_max)
 
-    # Step-function integral of S(t) over [0, tau]
-    in_tau = kt <= tau
-    t_grid = np.concatenate((kt[in_tau], [tau]))
-    s_grid = ks[in_tau]
-    dt = np.diff(t_grid)
-    rmst = float(np.sum(dt * s_grid))
+    # Step-function integral of S(t) strictly over [start_time, tau] (H8: no fabricated [0, start_time] plateau!)
+    in_tau = (kt >= t0 - 1e-12) & (kt <= tau)
+    kt_in = kt[in_tau]
+    ks_in = ks[in_tau]
+    if len(kt_in) == 0:
+        rmst = 0.0
+    else:
+        t_grid = np.concatenate((kt_in, [tau]))
+        dt = np.maximum(np.diff(t_grid), 0.0)
+        rmst = float(np.sum(dt * ks_in))
 
     lm_dict: dict[float, tuple[float, float, float]] = {}
     if landmark_times:
@@ -237,21 +247,29 @@ def compute_study_summary(
     ipd_df: pd.DataFrame,
     landmark_times: Optional[list[float]] = None,
     ref_arm_id: int = 0,
+    rmst_tau: Optional[float] = None,
+    start_time: float = 0.0,
 ) -> tuple[list[ArmSummaryStats], list[PairwiseComparisonStats]]:
     """Compute per-arm summary statistics and pairwise comparisons vs. ref_arm_id."""
     arm_ids = sorted(ipd_df["arm_id"].unique().tolist())
     max_t = float(ipd_df["time"].max())
     if landmark_times is None:
-        landmark_times = [round(max_t * f, 2) for f in (0.25, 0.5, 0.75)]
+        span = max(max_t - start_time, 1e-6)
+        landmark_times = [round(start_time + span * f, 2) for f in (0.25, 0.5, 0.75)]
 
-    # Common RMST horizon = min of arm max follow-ups
-    rmst_tau = min(float(ipd_df.loc[ipd_df["arm_id"] == aid, "time"].max()) for aid in arm_ids)
+    # Common RMST horizon = caller-specified rmst_tau OR min of arm max follow-ups
+    eff_tau = (
+        float(rmst_tau)
+        if rmst_tau is not None
+        else min(float(ipd_df.loc[ipd_df["arm_id"] == aid, "time"].max()) for aid in arm_ids)
+    )
 
     arm_stats = [
         compute_arm_summary(
             ipd_df[ipd_df["arm_id"] == aid],
             landmark_times=landmark_times,
-            rmst_tau=rmst_tau,
+            rmst_tau=eff_tau,
+            start_time=start_time,
         )
         for aid in arm_ids
     ]
@@ -272,6 +290,8 @@ def compute_study_summary(
             e_c = comp_df["status"].to_numpy(dtype=np.int32)
             hr, lo, hi, cox_p = cox_ph_two_arms(t_ref, e_ref, t_c, e_c)
             chi2, lr_p = logrank_test_two_arms(t_ref, e_ref, t_c, e_c)
+            log_hr = abs(float(np.log(hr))) if (np.isfinite(hr) and hr > 0) else 99.0
+            separated = bool(log_hr >= 9.5 or not np.isfinite(hr) or int(np.sum(e_ref)) == 0 or int(np.sum(e_c)) == 0)
             comparisons.append(
                 PairwiseComparisonStats(
                     ref_arm_label=ref_lbl,
@@ -282,6 +302,10 @@ def compute_study_summary(
                     cox_p_value=cox_p,
                     logrank_chi2=chi2,
                     logrank_p_value=lr_p,
+                    ref_arm_id=int(ref_arm_id),
+                    comp_arm_id=int(aid),
+                    cox_converged=(not separated),
+                    cox_separated=separated,
                 )
             )
 

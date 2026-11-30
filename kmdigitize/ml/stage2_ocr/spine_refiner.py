@@ -8,7 +8,7 @@ on raster figures, while gracefully preserving coarse estimates on tickless styl
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Optional
 
 import numpy as np
 
@@ -23,6 +23,7 @@ class SpineGeometry:
     y_spine_x: float       # Image x-coordinate of vertical y-axis spine
     x_spine_conf: float    # Peak darkness prominence in [0, 1]
     y_spine_conf: float    # Peak darkness prominence in [0, 1]
+    panel_box: Optional[BBox] = None  # Bounding plot_panel for panel-bounded tick strips
 
 
 @dataclass
@@ -118,7 +119,28 @@ def detect_axis_spines(
         y_spine_x=y_spine_x,
         x_spine_conf=max(0.0, row_prom),
         y_spine_conf=max(0.0, col_prom),
+        panel_box=plot_panel,
     )
+
+
+def _median_window_prominence(
+    profile: np.ndarray,
+    coarse_positions: list[float],
+    search_radius_px: int,
+    bound_lo: int,
+    bound_hi: int,
+) -> float:
+    """Measure median local tick-peak prominence strictly inside the coarse tick search windows."""
+    proms: list[float] = []
+    for px0 in coarse_positions:
+        c = int(round(px0))
+        lo = max(bound_lo, c - search_radius_px)
+        hi = min(bound_hi, c + search_radius_px + 1)
+        if hi - lo < 3:
+            continue
+        win = profile[lo:hi]
+        proms.append(float(np.max(win) - np.median(win)))
+    return float(np.median(proms)) if proms else 0.0
 
 
 def refine_tick_positions(
@@ -126,23 +148,31 @@ def refine_tick_positions(
     spine: SpineGeometry,
     coarse_positions: list[float],
     axis: Literal["x", "y"] = "x",
-    search_radius_px: int = 8,
+    search_radius_px: int = 6,
     tick_band_inner_px: int = 2,
     tick_band_outer_px: int = 7,
     min_tick_prominence: float = 0.15,
     check_inward: bool = True,
+    panel_box: Optional[BBox] = None,
 ) -> list[RefinedTick]:
-    """Refine coarse tick pixel coordinates using 1D darkness centroids along the axis spine.
+    """Refine coarse tick pixel coordinates using panel-bounded 1D darkness centroids along the axis spine.
 
     Samples a narrow strip just outside (and optionally just inside, for inward-tick
-    journal styles such as NEJM/SAS) the axis spine, excluding the spine stroke itself.
-    If no tick mark is visible within search_radius_px (e.g. tickless minimal theme),
-    keeps the coarse coordinate unchanged with refined=False.
+    journal styles such as NEJM/SAS) the axis spine, bounded to ``panel_box`` (or
+    ``spine.panel_box``) and choosing inward vs. outward strictly by local prominence
+    within the ``coarse_positions`` windows so curves/legends/tables cannot hijack the side.
     """
     dark = _to_darkness(image_rgb)
     h, w = dark.shape
+    pbox = panel_box if panel_box is not None else spine.panel_box
 
     if axis == "x":
+        axis_len = w
+        if pbox is not None:
+            bound_lo = max(0, int(np.floor(pbox.x1)) - search_radius_px)
+            bound_hi = min(w, int(np.ceil(pbox.x2)) + search_radius_px + 1)
+        else:
+            bound_lo, bound_hi = 0, w
         s_pos = int(round(spine.x_spine_y))
         # Outward = below x-spine (+y); inward = above x-spine (-y)
         out_lo = max(0, min(h, s_pos + tick_band_inner_px))
@@ -153,12 +183,22 @@ def refine_tick_positions(
             in_lo = max(0, min(h, s_pos - tick_band_outer_px + 1))
             in_hi = max(0, min(h, s_pos - tick_band_inner_px + 1))
             prof_in = dark[in_lo:in_hi, :].mean(axis=0) if in_hi > in_lo else np.zeros(w, dtype=np.float32)
-            # Pick whichever side has cleaner tick energy overall
-            profile = prof_out if float(np.percentile(prof_out, 98)) >= float(np.percentile(prof_in, 98)) else prof_in
+            out_score = _median_window_prominence(prof_out, coarse_positions, search_radius_px, bound_lo, bound_hi)
+            in_score = _median_window_prominence(prof_in, coarse_positions, search_radius_px, bound_lo, bound_hi)
+            # Prefer outward ticks whenever outward ticks are clearly present (curves sit inward!)
+            if out_score >= min_tick_prominence or out_score >= in_score:
+                profile = prof_out
+            else:
+                profile = prof_in
         else:
             profile = prof_out
-        axis_len = w
     else:
+        axis_len = h
+        if pbox is not None:
+            bound_lo = max(0, int(np.floor(pbox.y1)) - search_radius_px)
+            bound_hi = min(h, int(np.ceil(pbox.y2)) + search_radius_px + 1)
+        else:
+            bound_lo, bound_hi = 0, h
         s_pos = int(round(spine.y_spine_x))
         # Outward = left of y-spine (-x); inward = right of y-spine (+x)
         out_lo = max(0, min(w, s_pos - tick_band_outer_px + 1))
@@ -169,16 +209,20 @@ def refine_tick_positions(
             in_lo = max(0, min(w, s_pos + tick_band_inner_px))
             in_hi = max(0, min(w, s_pos + tick_band_outer_px))
             prof_in = dark[:, in_lo:in_hi].mean(axis=1) if in_hi > in_lo else np.zeros(h, dtype=np.float32)
-            profile = prof_out if float(np.percentile(prof_out, 98)) >= float(np.percentile(prof_in, 98)) else prof_in
+            out_score = _median_window_prominence(prof_out, coarse_positions, search_radius_px, bound_lo, bound_hi)
+            in_score = _median_window_prominence(prof_in, coarse_positions, search_radius_px, bound_lo, bound_hi)
+            if out_score >= min_tick_prominence or out_score >= in_score:
+                profile = prof_out
+            else:
+                profile = prof_in
         else:
             profile = prof_out
-        axis_len = h
 
     results: list[RefinedTick] = []
     for px0 in coarse_positions:
         c = int(round(px0))
-        lo = max(0, c - search_radius_px)
-        hi = min(axis_len, c + search_radius_px + 1)
+        lo = max(bound_lo, c - search_radius_px)
+        hi = min(bound_hi, c + search_radius_px + 1)
         if hi <= lo:
             results.append(RefinedTick(px0, px0, 0.0, 0.0, False))
             continue

@@ -124,6 +124,7 @@ def main() -> None:
     parser.add_argument("--warmup-steps", type=int, default=400)
     parser.add_argument("--pass1-prob", type=float, default=0.20, help="Fraction of train samples using Pass-1 (has_swatch=0, seed_map=0)")
     parser.add_argument("--val-aux-max", type=int, default=1000, help="Max val samples for seed-only & Pass-1 aux eval passes")
+    parser.add_argument("--max-consec-nonfinite", type=int, default=40, help="Abort cleanly after N consecutive non-finite batches")
     parser.add_argument("--amp", choices=["auto", "none", "fp16", "bf16"], default="auto")
     parser.add_argument("--num-workers", type=int, default=6)
     parser.add_argument("--exclude-engine", action="append", default=[], help="Exclude engine(s) for LOPO test")
@@ -274,6 +275,8 @@ def main() -> None:
         os.replace(tmp_path, path)
 
     try:
+        consec_nonfinite = 0
+        ema_rollbacks = 0
         for epoch in range(start_epoch, args.epochs):
             model.train()
             tr_loss, tr_mae, tr_yce, tr_inst, tr_cens = 0.0, 0.0, 0.0, 0.0, 0.0
@@ -292,18 +295,38 @@ def main() -> None:
                     loss, m = criterion(out, batch)
 
                 if not torch.isfinite(loss):
+                    consec_nonfinite += 1
                     n_restored = _restore_nonfinite_buffers(model, ema_model)
                     print(
-                        f"[WARN] Non-finite loss at epoch {epoch+1} batch {b_idx}; skipping batch "
-                        f"(restored {n_restored} BN buffer(s)).",
+                        f"[WARN] Non-finite loss at epoch {epoch+1} batch {b_idx} "
+                        f"(consec={consec_nonfinite}/{args.max_consec_nonfinite}, restored {n_restored} BN buffer(s)).",
                         flush=True,
                     )
                     del out, loss, m, batch
                     optimizer.zero_grad(set_to_none=True)
                     if device.type == "cuda":
                         torch.cuda.empty_cache()
+
+                    # Circuit breaker: try rolling weights back from clean EMA once at halfway, then abort cleanly
+                    # rather than burning GPU hours skipping thousands of batches!
+                    if consec_nonfinite == max(5, args.max_consec_nonfinite // 2) and ema_rollbacks < 2 and _all_finite(ema_model):
+                        model.load_state_dict(ema_model.state_dict())
+                        for pg in optimizer.param_groups:
+                            pg["lr"] *= 0.5
+                        ema_rollbacks += 1
+                        print(
+                            f"[WARN] Rolled model back to clean EMA weights and halved LR "
+                            f"(rollback #{ema_rollbacks}, lr={optimizer.param_groups[0]['lr']:.2e}).",
+                            flush=True,
+                        )
+                    elif consec_nonfinite >= args.max_consec_nonfinite:
+                        raise RuntimeError(
+                            f"Aborting cleanly after {consec_nonfinite} consecutive non-finite batches "
+                            "(clean best.pt / last.pt preserved; switch to bf16/fp32 or lower --lr)."
+                        )
                     continue
 
+                consec_nonfinite = 0
                 scaled_loss = loss / float(args.grad_accum)
                 scaler.scale(scaled_loss).backward()
                 del out, loss, scaled_loss, batch
@@ -358,20 +381,15 @@ def main() -> None:
                     sys.exit(0)
 
             # Evaluate EMA model strictly in FP32 across ALL 3 real inference modes:
-            # (1) swatch-only (+ censoring keypoint P/R/F1), (2) seed-only, (3) Pass-1 (0, 0) discovery
+            # (1) swatch-only, (2) seed-only (+ unbiased seed-guided censoring F1!), (3) Pass-1 (0, 0) discovery
             ema_model.eval()
             va_sw_loss, va_sw_mae, va_sw_steps = 0.0, 0.0, 0
-            c_tp, c_fp, c_fn = 0, 0, 0
             with torch.no_grad():
                 for vb_idx, batch in enumerate(val_swatch_loader):
                     batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
                     with torch.amp.autocast(device_type=device.type, enabled=False):
                         out = ema_model(batch["panel_input"].float(), batch["swatch_rgb"].float(), batch["has_swatch"].float())
                         _, m = criterion(out, batch)
-                        tp, fp, fn = censor_keypoint_prf1(out["censor_hm_logits"], batch["censor_hm"])
-                        c_tp += tp
-                        c_fp += fp
-                        c_fn += fn
                     if not (np.isfinite(m["loss"]) and np.isfinite(m["y_mae_px"])):
                         print(f"[WARN] Non-finite swatch val batch {vb_idx} at epoch {epoch+1}", flush=True)
                     va_sw_loss += m["loss"]
@@ -380,12 +398,17 @@ def main() -> None:
                     del out, batch
 
             va_sd_mae, va_sd_steps = 0.0, 0
+            c_tp, c_fp, c_fn = 0, 0, 0
             with torch.no_grad():
                 for batch in val_seed_loader:
                     batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
                     with torch.amp.autocast(device_type=device.type, enabled=False):
                         out = ema_model(batch["panel_input"].float(), batch["swatch_rgb"].float(), batch["has_swatch"].float())
                         _, m = criterion(out, batch)
+                        tp, fp, fn = censor_keypoint_prf1(out["censor_hm_logits"], batch["censor_hm"])
+                        c_tp += tp
+                        c_fp += fp
+                        c_fn += fn
                     va_sd_mae += m["y_mae_px"]
                     va_sd_steps += 1
                     del out, batch

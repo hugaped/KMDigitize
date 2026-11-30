@@ -114,13 +114,14 @@ def _prepare_curve(
     values: np.ndarray,
     curve_type: str = "survival",
     y_scale: str = "proportion",
+    start_time: Optional[float] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Normalize input curve to monotonic non-increasing survival S(t) in [0, 1] anchored at (0, 1)."""
+    """Normalize input curve to monotonic non-increasing survival S(t) in [0, 1] anchored at (start_time, 1)."""
     t = np.asarray(times, dtype=np.float64)
     s = np.asarray(values, dtype=np.float64)
-    if y_scale == "percent" or float(np.max(s)) > 1.05:
+    if len(s) > 0 and (y_scale == "percent" or float(np.max(s)) > 1.05):
         s = s / 100.0
-    if curve_type == "cuminc":
+    if curve_type in ("cuminc", "cumulative_incidence"):
         s = 1.0 - s
     s = np.clip(s, 0.0, 1.0)
 
@@ -128,12 +129,12 @@ def _prepare_curve(
     t = t[order]
     s = s[order]
 
-    # Ensure anchored at t = 0, S = 1
-    if len(t) == 0 or t[0] > 1e-9:
-        t = np.concatenate(([0.0], t))
+    t0 = 0.0 if start_time is None else float(start_time)
+    if len(t) == 0 or t[0] > t0 + 1e-9:
+        t = np.concatenate(([t0], t))
         s = np.concatenate(([1.0], s))
     else:
-        t[0] = 0.0
+        t[0] = t0
         s[0] = max(s[0], 1.0) if s[0] > 0.98 else s[0]
 
     # Enforce strict non-increasing monotonicity (handles tiny digitization jitter)
@@ -159,13 +160,14 @@ def reconstruct_ipd_guyot(
     arm_label: str = "Arm 1",
     curve_type: str = "survival",
     y_scale: str = "proportion",
+    start_time: Optional[float] = None,
 ) -> GuyotResult:
     """Reconstruct IPD for one arm using Guyot (2012) with optional censoring-tick refinement.
 
     Args:
         times: Digitized x-coordinates (time).
         survival: Digitized y-coordinates (survival or cuminc, proportion or percent).
-        risk_times: Optional risk-table timepoints (must start near 0 if provided).
+        risk_times: Optional risk-table timepoints.
         n_risk: Optional numbers at risk corresponding to risk_times.
         censor_times: Optional digitized censoring tick times (from Stage 3 detector).
         total_events: Optional total number of events reported in publication.
@@ -174,8 +176,10 @@ def reconstruct_ipd_guyot(
         arm_label: Human-readable arm name.
         curve_type: "survival" or "cuminc".
         y_scale: "proportion" or "percent".
+        start_time: Optional non-zero study start time (e.g. landmark or age axis).
     """
-    t_s, s_vals = _prepare_curve(times, survival, curve_type=curve_type, y_scale=y_scale)
+    eff_start = float(start_time) if start_time is not None else 0.0
+    t_s, s_vals = _prepare_curve(times, survival, curve_type=curve_type, y_scale=y_scale, start_time=eff_start)
     t_max = float(t_s[-1])
     rt_warnings: list[str] = []
 
@@ -200,7 +204,7 @@ def reconstruct_ipd_guyot(
         t_s, s_vals = _insert_risk_anchors(t_s, s_vals, rt_arr)
     else:
         n_init = int(n_init_fallback if n_init_fallback is not None else 100)
-        rt_arr = np.array([0.0], dtype=np.float64)
+        rt_arr = np.array([eff_start], dtype=np.float64)
         nr_arr = np.array([n_init], dtype=np.int64)
 
     K = len(t_s)
@@ -400,7 +404,7 @@ def reconstruct_ipd_guyot(
     )
 
     # Self-consistency verification: re-fit KM on reconstructed IPD and evaluate at input t_s
-    refit = fit_kaplan_meier(ipd_df["time"].to_numpy(), ipd_df["status"].to_numpy())
+    refit = fit_kaplan_meier(ipd_df["time"].to_numpy(), ipd_df["status"].to_numpy(), start_time=eff_start)
     refit_idx = np.clip(np.searchsorted(refit["times"], t_s, side="right") - 1, 0, len(refit["times"]) - 1)
     s_refit = refit["survival"][refit_idx]
     diffs = np.abs(s_vals - s_refit)

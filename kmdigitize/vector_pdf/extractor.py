@@ -271,11 +271,21 @@ def _build_step_curve_from_segments(
 
     Returns (times, survivals_0_1, short_censor_candidates).
     """
+    # H7: Separate primary thick stroke from thinner outlined CI envelopes sharing the same colour/dashes
+    widths = [s.width for s in arm_segs if s.is_horizontal and s.dx > 2.0]
+    if widths:
+        max_w = float(max(widths))
+        min_w = float(min(widths))
+        if max_w >= 1.35 * max(min_w, 0.1):
+            primary = [s for s in arm_segs if s.width >= 0.80 * max_w]
+            if sum(1 for s in primary if s.is_horizontal) >= 2:
+                arm_segs = primary
+
     h_segs = [s for s in arm_segs if s.is_horizontal]
     v_segs = [s for s in arm_segs if s.is_vertical]
 
-    # Identify censoring ticks: short vertical (or short cross) marks whose height is small
-    # and not bridging two distinct horizontal plateau levels
+    # Identify censoring ticks: short vertical marks touching (centered, upward, or downward) a horizontal plateau
+    # without bridging two distinct plateau levels
     horiz_levels = [s.mid_y for s in h_segs]
     censor_candidates: list[VectorSegment] = []
     step_v_segs: list[VectorSegment] = []
@@ -284,7 +294,8 @@ def _build_step_curve_from_segments(
         near_top = any(abs(hy - y_top) <= 1.2 for hy in horiz_levels)
         near_bot = any(abs(hy - y_bot) <= 1.2 for hy in horiz_levels)
         near_mid = any(abs(hy - vs.mid_y) <= 1.2 for hy in horiz_levels)
-        if near_mid and not (near_top and near_bot) and vs.dy <= 14.0:
+        touches_one_level = (near_mid or near_top or near_bot) and not (near_top and near_bot)
+        if touches_one_level and vs.dy <= 14.0:
             censor_candidates.append(vs)
         else:
             step_v_segs.append(vs)
@@ -292,8 +303,8 @@ def _build_step_curve_from_segments(
     if not h_segs:
         return np.array([]), np.array([]), censor_candidates
 
-    # Sort horizontal plateaus left-to-right and emit exact step-function vertices
-    h_sorted = sorted(h_segs, key=lambda s: (min(s.x0, s.x1), max(s.x0, s.x1)))
+    # Sort horizontal plateaus left-to-right; drop overlapping secondary CI segments at same x
+    h_sorted = sorted(h_segs, key=lambda s: (min(s.x0, s.x1), -s.width, max(s.x0, s.x1)))
     pts_x: list[float] = []
     pts_y: list[float] = []
 
@@ -304,11 +315,13 @@ def _build_step_curve_from_segments(
             pts_x.extend([xl, xr])
             pts_y.extend([ym, ym])
         else:
-            # Merge collinear contiguous plateaus
-            if abs(ym - pts_y[-1]) <= 0.6 and xl <= pts_x[-1] + 2.0:
+            # Skip overlapping secondary trace (e.g. outlined CI band) whose span is already covered
+            if xr <= pts_x[-1] - 1.5 and abs(ym - pts_y[-1]) > 2.5:
+                continue
+            # Merge collinear contiguous plateaus (including dashed segments separated by up to 8 pt)
+            if abs(ym - pts_y[-1]) <= 0.6 and xl <= pts_x[-1] + 8.0:
                 pts_x[-1] = max(pts_x[-1], xr)
             else:
-                # Vertical step drop at xl (or previous xr)
                 step_x = xl if xl >= pts_x[-1] - 1.5 else pts_x[-1]
                 if step_x > pts_x[-1] + 0.5:
                     pts_x.append(step_x)
@@ -477,10 +490,10 @@ def extract_km_from_primitives(
             warnings=["Detected vector axes but no interior step curves; route to raster ML pipeline."],
         )
 
-    # Infer curve direction from average initial vs final y
+    # Infer curve direction from average initial vs final y (uses Stage 4 'cuminc' contract!)
     mean_start = float(np.mean([a.survivals[0] for a in arms]))
     mean_end = float(np.mean([a.survivals[-1] for a in arms]))
-    curve_type = "cumulative_incidence" if (mean_start < 0.25 and mean_end >= mean_start) else "survival"
+    curve_type = "cuminc" if (mean_start < 0.25 and mean_end >= mean_start) else "survival"
 
     risk_times, risk_rows = _extract_risk_table(text_spans, calib, panel)
 
@@ -516,26 +529,37 @@ def _pdf_page_to_primitives(pdf_path: Path, page_index: int = 0) -> tuple[list[V
         segments: list[VectorSegment] = []
         for d in page.get_drawings():
             color = d.get("color")
-            if color is None:
+            fill = d.get("fill")
+            # Accept stroked drawings OR thin filled strokes/rects (some PDF exporters stroke curves as thin filled rects)
+            raw_col = color if color is not None else fill
+            if raw_col is None:
                 continue
-            rgb = tuple(float(c) for c in color[:3]) if len(color) >= 3 else (float(color[0]),) * 3
+            rgb = tuple(float(c) for c in raw_col[:3]) if len(raw_col) >= 3 else (float(raw_col[0]),) * 3
             width = float(d.get("width") or 1.0)
             dashes_raw = str(d.get("dashes") or "").strip()
             dashes = "solid" if (not dashes_raw or dashes_raw in ("[] 0", "[]")) else dashes_raw
 
             for item in d.get("items", []):
                 op = item[0]
-                if op == "l":
+                if op == "l" and color is not None:
                     p0, p1 = item[1], item[2]
                     segments.append(VectorSegment(p0.x, p0.y, p1.x, p1.y, rgb, width, dashes))
                 elif op == "re":
                     r = item[1]
-                    # Only emit stroked thin rectangles as segments (avoid solid fills)
-                    if d.get("fill") is None:
+                    rw, rh = abs(float(r.x1 - r.x0)), abs(float(r.y1 - r.y0))
+                    if color is not None and fill is None:
                         segments.append(VectorSegment(r.x0, r.y0, r.x1, r.y0, rgb, width, dashes))
                         segments.append(VectorSegment(r.x0, r.y1, r.x1, r.y1, rgb, width, dashes))
                         segments.append(VectorSegment(r.x0, r.y0, r.x0, r.y1, rgb, width, dashes))
                         segments.append(VectorSegment(r.x1, r.y0, r.x1, r.y1, rgb, width, dashes))
+                    elif fill is not None and color is None:
+                        # Thin filled horizontal/vertical stroke (e.g. R/Cairo/Illustrator line exported as thin rect)
+                        if rh <= 3.0 and rw > 3.0:
+                            ym = 0.5 * (r.y0 + r.y1)
+                            segments.append(VectorSegment(r.x0, ym, r.x1, ym, rgb, rh, dashes))
+                        elif rw <= 3.0 and rh > 3.0:
+                            xm = 0.5 * (r.x0 + r.x1)
+                            segments.append(VectorSegment(xm, r.y0, xm, r.y1, rgb, rw, dashes))
 
         text_spans: list[TextSpan] = []
         td = page.get_text("dict")

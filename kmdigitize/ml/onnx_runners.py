@@ -1,0 +1,383 @@
+"""100% offline CPU ONNX Runtime inference wrappers for Stage 1 (YOLOv8m) and Stage 3 (ConvNeXt-FPN).
+
+Zero PyTorch or cloud dependencies required at inference time — only NumPy, Pillow, and onnxruntime.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional, Protocol
+
+import numpy as np
+from PIL import Image
+
+from kmdigitize.ml.export_onnx import STAGE3_OUTPUT_NAMES
+from kmdigitize.ml.stage1_layout.dataset import LAYOUT_CLASSES
+from kmdigitize.ml.stage3_curves.dataset import _anisotropic_crop, render_censor_targets
+from kmdigitize.schema import BBox
+
+
+@dataclass
+class LayoutDetection:
+    """Single Stage 1 YOLO bounding-box detection in full-image pixel coordinates."""
+
+    cls_id: int
+    cls_name: str
+    box: BBox
+    confidence: float
+
+
+@dataclass
+class Stage1LayoutResult:
+    """Structured Stage 1 layout and tick-spine detections."""
+
+    plot_panel: BBox
+    x_axis_region: Optional[BBox] = None
+    y_axis_region: Optional[BBox] = None
+    legend_box: Optional[BBox] = None
+    legend_swatches: list[BBox] = field(default_factory=list)
+    risk_table_box: Optional[BBox] = None
+    inset_boxes: list[BBox] = field(default_factory=list)
+    x_tick_spines: list[tuple[float, float]] = field(default_factory=list)  # (cx, cy)
+    y_tick_spines: list[tuple[float, float]] = field(default_factory=list)  # (cx, cy)
+    all_detections: list[LayoutDetection] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+class LayoutDetectorBackend(Protocol):
+    """Protocol for Stage 1 layout detector (real ONNX runner or test stub)."""
+
+    def detect(self, image: Image.Image) -> Stage1LayoutResult: ...
+
+
+class CurveExtractorBackend(Protocol):
+    """Protocol for Stage 3 curve & censoring extractor (real ONNX runner or test stub)."""
+
+    img_width: int
+    img_height: int
+
+    def run(
+        self,
+        panel_rgb: np.ndarray,
+        swatch_rgb: Optional[np.ndarray] = None,
+        seed_xy: Optional[tuple[float, float]] = None,
+    ) -> dict[str, np.ndarray]: ...
+
+
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    x_c = np.clip(x.astype(np.float64), -30.0, 30.0)
+    return (1.0 / (1.0 + np.exp(-x_c))).astype(np.float32)
+
+
+def _softmax_axis0(x: np.ndarray) -> np.ndarray:
+    x_f = x.astype(np.float64)
+    x_shift = x_f - np.max(x_f, axis=0, keepdims=True)
+    ex = np.exp(x_shift)
+    return (ex / np.maximum(np.sum(ex, axis=0, keepdims=True), 1e-12)).astype(np.float32)
+
+
+def _nms_xyxy(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float = 0.45) -> list[int]:
+    """Pure-NumPy greedy Non-Maximum Suppression on (N, 4) xyxy boxes."""
+    if len(boxes) == 0:
+        return []
+    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+    areas = np.maximum(0.0, x2 - x1) * np.maximum(0.0, y2 - y1)
+    order = np.argsort(scores)[::-1]
+    keep: list[int] = []
+
+    while len(order) > 0:
+        i = int(order[0])
+        keep.append(i)
+        if len(order) == 1:
+            break
+        rest = order[1:]
+        xx1 = np.maximum(x1[i], x1[rest])
+        yy1 = np.maximum(y1[i], y1[rest])
+        xx2 = np.minimum(x2[i], x2[rest])
+        yy2 = np.minimum(y2[i], y2[rest])
+        inter = np.maximum(0.0, xx2 - xx1) * np.maximum(0.0, yy2 - yy1)
+        union = np.maximum(areas[i] + areas[rest] - inter, 1e-8)
+        iou = inter / union
+        order = rest[iou <= iou_thresh]
+    return keep
+
+
+def _letterbox_image(img: Image.Image, target_size: int = 1024) -> tuple[np.ndarray, float, float, float]:
+    """Ultralytics-compatible aspect-preserving letterbox resize to (target_size, target_size)."""
+    rgb = img.convert("RGB")
+    orig_w, orig_h = rgb.size
+    scale = min(float(target_size) / float(orig_w), float(target_size) / float(orig_h))
+    new_w = max(1, int(round(orig_w * scale)))
+    new_h = max(1, int(round(orig_h * scale)))
+    resized = rgb.resize((new_w, new_h), resample=Image.Resampling.BILINEAR)
+
+    pad_x = (target_size - new_w) * 0.5
+    pad_y = (target_size - new_h) * 0.5
+    left = int(round(pad_x - 0.1))
+    top = int(round(pad_y - 0.1))
+
+    canvas = Image.new("RGB", (target_size, target_size), (114, 114, 114))
+    canvas.paste(resized, (left, top))
+    arr = np.asarray(canvas, dtype=np.float32).transpose(2, 0, 1) / 255.0
+    return arr[None], scale, float(left), float(top)
+
+
+class Stage1OnnxDetector:
+    """Offline ONNX Runtime CPU detector for Stage 1 YOLOv8m layout + tick-spine localization."""
+
+    def __init__(
+        self,
+        onnx_path: Path,
+        imgsz: int = 1024,
+        conf_thresh: float = 0.25,
+        tick_conf_thresh: float = 0.20,
+        iou_thresh: float = 0.45,
+        num_threads: Optional[int] = None,
+    ) -> None:
+        self.onnx_path = Path(onnx_path)
+        self.imgsz = int(imgsz)
+        self.conf_thresh = float(conf_thresh)
+        self.tick_conf_thresh = float(tick_conf_thresh)
+        self.iou_thresh = float(iou_thresh)
+        self.num_threads = num_threads
+        self._sess = None
+        self._input_name: str = "images"
+
+    def _lazy_init(self) -> None:
+        if self._sess is not None:
+            return
+        if not self.onnx_path.exists():
+            raise FileNotFoundError(f"Stage 1 ONNX model not found: {self.onnx_path}")
+        try:
+            import onnxruntime as ort  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError(
+                "onnxruntime is required for offline ML inference. Install with `pip install onnxruntime`."
+            ) from exc
+
+        opts = ort.SessionOptions()
+        if self.num_threads is not None:
+            opts.intra_op_num_threads = int(self.num_threads)
+        self._sess = ort.InferenceSession(str(self.onnx_path), sess_options=opts, providers=["CPUExecutionProvider"])
+        inp = self._sess.get_inputs()[0]
+        self._input_name = inp.name
+        if len(inp.shape) == 4 and isinstance(inp.shape[2], int):
+            self.imgsz = int(inp.shape[2])
+
+    def detect(self, image: Image.Image) -> Stage1LayoutResult:
+        self._lazy_init()
+        orig_w, orig_h = image.size
+        inp_tensor, scale, pad_l, pad_t = _letterbox_image(image, target_size=self.imgsz)
+        raw = self._sess.run(None, {self._input_name: inp_tensor})[0]  # type: ignore[union-attr]
+
+        # Standard Ultralytics YOLOv8 ONNX output: (1, 4 + C, N) -> transpose to (N, 4 + C)
+        pred = np.asarray(raw, dtype=np.float32)
+        if pred.ndim == 3:
+            pred = pred[0]
+        if pred.shape[0] == 4 + len(LAYOUT_CLASSES) and pred.shape[1] != 4 + len(LAYOUT_CLASSES):
+            pred = pred.T
+
+        boxes_cxcywh = pred[:, :4]
+        cls_scores = pred[:, 4:]
+        cls_ids = np.argmax(cls_scores, axis=1)
+        confs = cls_scores[np.arange(len(pred)), cls_ids]
+
+        min_thr = min(self.conf_thresh, self.tick_conf_thresh)
+        keep_mask = confs >= min_thr
+        boxes_cxcywh = boxes_cxcywh[keep_mask]
+        cls_ids = cls_ids[keep_mask]
+        confs = confs[keep_mask]
+
+        # Convert cx,cy,w,h (letterbox coords) -> x1,y1,x2,y2 (original image coords)
+        x1 = (boxes_cxcywh[:, 0] - 0.5 * boxes_cxcywh[:, 2] - pad_l) / scale
+        y1 = (boxes_cxcywh[:, 1] - 0.5 * boxes_cxcywh[:, 3] - pad_t) / scale
+        x2 = (boxes_cxcywh[:, 0] + 0.5 * boxes_cxcywh[:, 2] - pad_l) / scale
+        y2 = (boxes_cxcywh[:, 1] + 0.5 * boxes_cxcywh[:, 3] - pad_t) / scale
+        boxes_xyxy = np.stack(
+            [
+                np.clip(x1, 0.0, float(orig_w)),
+                np.clip(y1, 0.0, float(orig_h)),
+                np.clip(x2, 0.0, float(orig_w)),
+                np.clip(y2, 0.0, float(orig_h)),
+            ],
+            axis=1,
+        )
+
+        detections: list[LayoutDetection] = []
+        for cid in range(len(LAYOUT_CLASSES)):
+            cname = LAYOUT_CLASSES[cid]
+            thr = self.tick_conf_thresh if cid in (7, 8) else self.conf_thresh
+            cmask = (cls_ids == cid) & (confs >= thr)
+            if not np.any(cmask):
+                continue
+            c_boxes = boxes_xyxy[cmask]
+            c_scores = confs[cmask]
+            keep = _nms_xyxy(c_boxes, c_scores, iou_thresh=self.iou_thresh)
+            for k in keep:
+                b = c_boxes[k]
+                detections.append(
+                    LayoutDetection(
+                        cls_id=cid,
+                        cls_name=cname,
+                        box=BBox(x1=float(b[0]), y1=float(b[1]), x2=float(b[2]), y2=float(b[3])),
+                        confidence=float(c_scores[k]),
+                    )
+                )
+
+        return pack_stage1_detections(detections, orig_w=orig_w, orig_h=orig_h)
+
+
+def pack_stage1_detections(
+    detections: list[LayoutDetection], orig_w: int, orig_h: int
+) -> Stage1LayoutResult:
+    """Organize flat Stage 1 detections into a structured ``Stage1LayoutResult``."""
+    warnings: list[str] = []
+
+    def _best(cls_name: str) -> Optional[BBox]:
+        cands = [d for d in detections if d.cls_name == cls_name]
+        if not cands:
+            return None
+        return max(cands, key=lambda d: d.confidence).box
+
+    panel = _best("plot_panel")
+    if panel is None:
+        warnings.append("Stage 1 did not detect plot_panel — using conservative central fallback box.")
+        panel = BBox(x1=0.12 * orig_w, y1=0.08 * orig_h, x2=0.95 * orig_w, y2=0.72 * orig_h)
+
+    swatches = [
+        d.box for d in sorted((d for d in detections if d.cls_name == "legend_swatch"), key=lambda d: (d.box.y1, d.box.x1))
+    ]
+    insets = [d.box for d in detections if d.cls_name == "inset_clutter"]
+
+    x_ticks = sorted(
+        [(0.5 * (d.box.x1 + d.box.x2), 0.5 * (d.box.y1 + d.box.y2)) for d in detections if d.cls_name == "x_tick_spine"],
+        key=lambda p: p[0],
+    )
+    y_ticks = sorted(
+        [(0.5 * (d.box.x1 + d.box.x2), 0.5 * (d.box.y1 + d.box.y2)) for d in detections if d.cls_name == "y_tick_spine"],
+        key=lambda p: p[1],
+    )
+
+    return Stage1LayoutResult(
+        plot_panel=panel,
+        x_axis_region=_best("x_axis_region"),
+        y_axis_region=_best("y_axis_region"),
+        legend_box=_best("legend_box"),
+        legend_swatches=swatches,
+        risk_table_box=_best("risk_table_box"),
+        inset_boxes=insets,
+        x_tick_spines=x_ticks,
+        y_tick_spines=y_ticks,
+        all_detections=detections,
+        warnings=warnings,
+    )
+
+
+class Stage3OnnxExtractor:
+    """Offline FP32 ONNX Runtime CPU runner for Stage 3 anisotropic 1024x512 curve & censoring extractor."""
+
+    def __init__(
+        self,
+        onnx_path: Path,
+        img_width: int = 1024,
+        img_height: int = 512,
+        swatch_size: tuple[int, int] = (32, 64),
+        num_threads: Optional[int] = None,
+    ) -> None:
+        self.onnx_path = Path(onnx_path)
+        self.img_width = int(img_width)
+        self.img_height = int(img_height)
+        self.swatch_h, self.swatch_w = swatch_size
+        self.num_threads = num_threads
+        self._sess = None
+
+    def _lazy_init(self) -> None:
+        if self._sess is not None:
+            return
+        if not self.onnx_path.exists():
+            raise FileNotFoundError(f"Stage 3 ONNX model not found: {self.onnx_path}")
+        try:
+            import onnxruntime as ort  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError(
+                "onnxruntime is required for offline ML inference. Install with `pip install onnxruntime`."
+            ) from exc
+
+        opts = ort.SessionOptions()
+        if self.num_threads is not None:
+            opts.intra_op_num_threads = int(self.num_threads)
+        self._sess = ort.InferenceSession(str(self.onnx_path), sess_options=opts, providers=["CPUExecutionProvider"])
+        inp = self._sess.get_inputs()[0]
+        if len(inp.shape) == 4 and isinstance(inp.shape[2], int) and isinstance(inp.shape[3], int):
+            self.img_height = int(inp.shape[2])
+            self.img_width = int(inp.shape[3])
+
+    def run(
+        self,
+        panel_rgb: np.ndarray,
+        swatch_rgb: Optional[np.ndarray] = None,
+        seed_xy: Optional[tuple[float, float]] = None,
+    ) -> dict[str, np.ndarray]:
+        """Run one forward pass (Pass-1 when both swatch_rgb & seed_xy are None; Pass-2 otherwise).
+
+        Args:
+            panel_rgb: Panel RGB array ``(H_p, W_p, 3)`` uint8/float (automatically resized to model HxW).
+            swatch_rgb: Optional legend swatch RGB array ``(H_s, W_s, 3)``.
+            seed_xy: Optional ``(x_dec, y_dec)`` spatial seed in model ``(img_width, img_height)`` space.
+        """
+        self._lazy_init()
+        p_img = Image.fromarray(np.asarray(panel_rgb, dtype=np.uint8)).convert("RGB")
+        if p_img.size != (self.img_width, self.img_height):
+            p_img = p_img.resize((self.img_width, self.img_height), resample=Image.Resampling.BILINEAR)
+        p_arr = np.asarray(p_img, dtype=np.float32).transpose(2, 0, 1) / 255.0
+
+        seed_map = np.zeros((1, self.img_height, self.img_width), dtype=np.float32)
+        if seed_xy is not None:
+            sm, _ = render_censor_targets([(float(seed_xy[0]), float(seed_xy[1]), 1)], self.img_width, self.img_height, sigma=5.0)
+            seed_map[0] = sm
+        panel_input = np.concatenate([p_arr, seed_map], axis=0)[None]  # (1, 4, H, W)
+
+        if swatch_rgb is not None:
+            s_img = Image.fromarray(np.asarray(swatch_rgb, dtype=np.uint8)).convert("RGB")
+            s_img = s_img.resize((self.swatch_w, self.swatch_h), resample=Image.Resampling.BILINEAR)
+            sw_arr = (np.asarray(s_img, dtype=np.float32).transpose(2, 0, 1) / 255.0)[None]
+            has_sw = np.array([1.0], dtype=np.float32)
+        else:
+            sw_arr = np.zeros((1, 3, self.swatch_h, self.swatch_w), dtype=np.float32)
+            has_sw = np.array([0.0], dtype=np.float32)
+
+        raw_outs = self._sess.run(  # type: ignore[union-attr]
+            STAGE3_OUTPUT_NAMES,
+            {"panel_input": panel_input, "swatch_rgb": sw_arr, "has_swatch": has_sw},
+        )
+        raw_map = {name: np.asarray(arr[0], dtype=np.float32) for name, arr in zip(STAGE3_OUTPUT_NAMES, raw_outs)}
+
+        # Compute ready-to-decode probability maps cleanly in float32
+        aux_probs = _sigmoid(raw_map["aux_logits"])
+        return {
+            "col_y_prob": _softmax_axis0(raw_map["col_y_logits"]),         # (H, W)
+            "y_hat_col": raw_map["y_hat_col"],                             # (W,)
+            "exist_prob": _sigmoid(raw_map["exist_col_logits"]),           # (W,)
+            "drop_prob": _sigmoid(raw_map["drop_col_logits"]),             # (W,)
+            "censor_hm_prob": _sigmoid(raw_map["censor_hm_logits"][0]),    # (H, W)
+            "censor_dens": np.maximum(raw_map["censor_dens"][0], 0.0),     # (H, W)
+            "curve_prob": _sigmoid(raw_map["curve_logits"][0]),            # (H, W)
+            "all_curves_prob": aux_probs[0],                               # (H, W)
+            "nuisance_prob": aux_probs[1],                                 # (H, W)
+            "inst_embed": raw_map["inst_embed"],                           # (D, H, W)
+        }
+
+
+def crop_panel_for_stage3(
+    img: Image.Image,
+    plot_panel: BBox,
+    pad_px: float = 6.0,
+) -> tuple[np.ndarray, int, int]:
+    """Crop full-resolution panel RGB array + top-left offset ``(crop_x0, crop_y0)`` in full image."""
+    x0 = max(0, int(np.floor(plot_panel.x1 - pad_px)))
+    y0 = max(0, int(np.floor(plot_panel.y1 - pad_px)))
+    x1 = min(img.width, max(x0 + 4, int(np.ceil(plot_panel.x2 + pad_px))))
+    y1 = min(img.height, max(y0 + 4, int(np.ceil(plot_panel.y2 + pad_px))))
+    sub = img.convert("RGB").crop((x0, y0, x1, y1))
+    return np.asarray(sub, dtype=np.uint8), x0, y0

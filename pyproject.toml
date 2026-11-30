@@ -51,6 +51,7 @@ dev = [
 
 [project.scripts]
 kmdigitize-gen = "kmdigitize.data_gen.py_generator.cli:main"
+kmdigitize-run = "kmdigitize.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["kmdigitize*"]

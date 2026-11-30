@@ -99,6 +99,7 @@ def _reconstruct_case(
     risk_times: Optional[list[float]],
     risk_counts_per_arm: Optional[list[Optional[list[int]]]],
     solver: Literal["constrained", "guyot"] = "constrained",
+    allow_gt_n_init_fallback: bool = True,
 ) -> tuple[pd.DataFrame, list[float], list[bool]]:
     """Convert pixel curves + calibration + risk table into reconstructed study IPD."""
     recon_dfs: list[pd.DataFrame] = []
@@ -119,7 +120,11 @@ def _reconstruct_case(
         elif arm.risk_counts is not None:
             n_risk = arm.risk_counts
 
-        n_init_fb = int(len(case.gt_ipd[case.gt_ipd["arm_id"] == arm.arm_id]))
+        if n_risk is None and not allow_gt_n_init_fallback:
+            # Never leak ground-truth N into pred_risk_only / end_to_end evaluation!
+            n_init_fb = 100
+        else:
+            n_init_fb = int(len(case.gt_ipd[case.gt_ipd["arm_id"] == arm.arm_id]))
         res = fn(
             times=t_vals,
             survival=y_vals,
@@ -189,14 +194,18 @@ def evaluate_oracle_decomposition(
                 risk_times=r_times,
                 risk_counts_per_arm=r_counts,
                 solver=solver,
+                allow_gt_n_init_fallback=(not use_pred_risk),
             )
             km_maes_all.extend(km_maes)
             exact_flags.extend(exacts)
 
             max_t = float(case.gt_ipd["time"].max())
             lm_grid = [round(max_t * f, 4) for f in (0.25, 0.50, 0.75)]
-            gt_arms_st, gt_comps = compute_study_summary(case.gt_ipd, landmark_times=lm_grid)
-            pr_arms_st, pr_comps = compute_study_summary(recon_ipd, landmark_times=lm_grid)
+            # Always compare RMST over the EXACT same horizon tau across GT and reconstructed IPD!
+            gt_arm_ids = sorted(case.gt_ipd["arm_id"].unique().tolist())
+            shared_tau = min(float(case.gt_ipd.loc[case.gt_ipd["arm_id"] == aid, "time"].max()) for aid in gt_arm_ids)
+            gt_arms_st, gt_comps = compute_study_summary(case.gt_ipd, landmark_times=lm_grid, rmst_tau=shared_tau)
+            pr_arms_st, pr_comps = compute_study_summary(recon_ipd, landmark_times=lm_grid, rmst_tau=shared_tau)
 
             gt_by_id = {s.arm_id: s for s in gt_arms_st}
             for ps in pr_arms_st:
@@ -213,8 +222,12 @@ def evaluate_oracle_decomposition(
                     rmst_rel_errs.append(abs(ps.rmst - gs.rmst) / gs.rmst)
 
             if gt_comps and pr_comps:
+                pr_comp_by_pair = {(c.ref_arm_id, c.comp_arm_id): c for c in pr_comps}
                 case_hr_errs: list[float] = []
-                for gc, pc in zip(gt_comps, pr_comps):
+                for gc in gt_comps:
+                    pc = pr_comp_by_pair.get((gc.ref_arm_id, gc.comp_arm_id))
+                    if pc is None:
+                        continue
                     if np.isfinite(gc.hazard_ratio) and np.isfinite(pc.hazard_ratio) and gc.hazard_ratio > 0 and pc.hazard_ratio > 0:
                         err = abs(float(np.log(pc.hazard_ratio)) - float(np.log(gc.hazard_ratio)))
                         log_hr_errs.append(err)

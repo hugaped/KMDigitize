@@ -71,38 +71,48 @@ def parse_risk_table_tokens(
     tick_x_positions: list[float],
     tick_values: list[float],
     panel_left_x: float,
-    row_merge_tol_px: float = 10.0,
+    row_merge_tol_px: Optional[float] = None,
 ) -> ParsedRiskTable:
     """Group OCR tokens inside the risk-table box into (arms x timepoints) rows and verify monotonicity.
 
     Handles:
     - Standard integer cells & comma-separated thousands ('17,662')
-    - Inline parenthetical counts ('120 (14)')
+    - Inline parenthetical counts ('120 (14)') AND OCR-split adjacent tokens ('120' + '(14)')
     - Interleaved parenthetical interval events between x-ticks ('441  (4)  422  (5)  411', NEJM/Lancet/Stata)
     - Privacy-redacted small cells ('<10', '≤5', JAMA) flagged as None with warning
     - Non-risk decimal percentage rows ('27.3  51.8  57.8') rejected with warning
+    - Wrapped multi-line left-margin arm labels merged with their nearest numeric row
+    - Stacked 'No. of Events' / 'Number Censored' sub-tables cleanly stopped before merging as fake arms
     """
     warnings: list[str] = []
     if not tokens or not tick_x_positions:
         return ParsedRiskTable(timepoints=list(tick_values), row_labels=[], n_risk_matrix=[], warnings=["Empty risk table"])
 
-    # Drop obvious header tokens ("No. at Risk", "Number at risk", "No. of Events", "Patients at risk")
-    header_re = re.compile(
-        r"(no\.?\s*(at|of)\s*(risk|events)|numbers?\s+at\s+risk|patients?\s+at\s+risk|at\s+risk)",
-        re.IGNORECASE,
-    )
-    filtered = [t for t in tokens if not header_re.search(t.text)]
-    if not filtered:
-        return ParsedRiskTable(timepoints=list(tick_values), row_labels=[], n_risk_matrix=[], warnings=["Only headers detected"])
+    # Scale row merge tolerance dynamically by median OCR box height when not explicitly provided
+    if row_merge_tol_px is None:
+        heights = [max(1.0, t.box.height) for t in tokens if t.box.height > 0.5]
+        med_h = float(np.median(heights)) if heights else 14.0
+        eff_tol = max(6.0, 0.65 * med_h)
+    else:
+        eff_tol = float(row_merge_tol_px)
 
-    # Cluster tokens into horizontal rows by y-center
-    filtered.sort(key=lambda t: t.cy)
+    # Sort all tokens top-to-bottom and cluster into horizontal rows FIRST (so stacked section headers stay intact)
+    sorted_tokens = sorted(tokens, key=lambda t: t.cy)
     row_clusters: list[list[OCRToken]] = []
-    for tok in filtered:
-        if not row_clusters or abs(tok.cy - float(np.mean([x.cy for x in row_clusters[-1]]))) > row_merge_tol_px:
+    for tok in sorted_tokens:
+        if not row_clusters or abs(tok.cy - float(np.mean([x.cy for x in row_clusters[-1]]))) > eff_tol:
             row_clusters.append([tok])
         else:
             row_clusters[-1].append(tok)
+
+    risk_header_re = re.compile(
+        r"(no\.?\s*at\s*risk|numbers?\s+at\s+risk|patients?\s+at\s+risk|subjects?\s+at\s+risk|\bat\s+risk\b)",
+        re.IGNORECASE,
+    )
+    stop_section_re = re.compile(
+        r"(no\.?\s*of\s*(events?|censored)|numbers?\s+of\s*(events?|censored)|cumulative\s+(events?|censored|incidence))",
+        re.IGNORECASE,
+    )
 
     # Ensure ticks are sorted left-to-right
     order_t = np.argsort(np.asarray(tick_x_positions, dtype=np.float64))
@@ -112,19 +122,34 @@ def parse_risk_table_tokens(
     max_col_dist = col_spacing * 0.45
 
     row_labels: list[str] = []
+    row_ys: list[float] = []
     n_risk_matrix: list[list[Optional[int]]] = []
     aux_matrix: list[list[Optional[int]]] = []
     iv_matrix: list[list[Optional[int]]] = []
     any_aux = False
     any_iv = False
+    pending_label_parts: list[tuple[float, str]] = []  # Wrapped label line preceding a numeric row
 
     for cluster in row_clusters:
         cluster.sort(key=lambda t: t.cx)
+        row_text = " ".join(t.text.strip() for t in cluster)
+        row_cy = float(np.mean([t.cy for t in cluster]))
+
+        # Stop cleanly if a stacked "No. of Events" / "Cumulative Events" sub-table starts after risk rows
+        if stop_section_re.search(row_text) and not risk_header_re.search(row_text):
+            if n_risk_matrix:
+                warnings.append(f"Stopped before stacked sub-table header ('{row_text}')")
+                break
+            continue
+
+        # Drop standard "Number at risk" header row (only if it has no numeric cells)
+        in_table_tokens = [t for t in cluster if t.cx >= panel_left_x - col_spacing * 0.35]
+        n_int_cells = sum(1 for t in in_table_tokens if parse_risk_cell(t.text)[0] is not None)
+        if risk_header_re.search(row_text) and n_int_cells == 0:
+            continue
 
         # Reject non-risk decimal rows (e.g., landmark survival/incidence % tables like '27.3  51.8  57.8')
-        in_table_tokens = [t for t in cluster if t.cx >= panel_left_x - col_spacing * 0.35]
         n_decimal = sum(1 for t in in_table_tokens if _DECIMAL_RE.match(t.text.strip()))
-        n_int_cells = sum(1 for t in in_table_tokens if parse_risk_cell(t.text)[0] is not None)
         if n_decimal >= 2 and n_decimal >= n_int_cells:
             warnings.append("Skipped non-risk decimal row (likely landmark percentage table)")
             continue
@@ -134,21 +159,24 @@ def parse_risk_table_tokens(
         row_aux: list[Optional[int]] = [None] * len(tick_xs)
         row_iv: list[Optional[int]] = [None] * max(0, len(tick_xs) - 1)
         redacted_notes: list[tuple[int, str]] = []
+        near_tick_parens: list[tuple[float, int]] = []
 
         for tok in cluster:
-            # 1. Interleaved parenthetical interval events sitting midway between two x-ticks
+            # 1. Standalone parenthetical count: interleaved between ticks OR OCR-split next to a tick cell
             iv_val = parse_interleaved_event(tok.text)
-            if iv_val is not None and len(tick_xs) >= 2 and tok.cx >= tick_xs[0]:
+            if iv_val is not None and tok.cx >= panel_left_x - col_spacing * 0.35:
                 placed_iv = False
-                for j in range(len(tick_xs) - 1):
-                    dx = tick_xs[j + 1] - tick_xs[j]
-                    if dx > 1e-6 and (tick_xs[j] + 0.18 * dx) <= tok.cx <= (tick_xs[j + 1] - 0.18 * dx):
-                        row_iv[j] = iv_val
-                        any_iv = True
-                        placed_iv = True
-                        break
-                if placed_iv:
-                    continue
+                if len(tick_xs) >= 2 and tok.cx >= tick_xs[0]:
+                    for j in range(len(tick_xs) - 1):
+                        dx = tick_xs[j + 1] - tick_xs[j]
+                        if dx > 1e-6 and (tick_xs[j] + 0.22 * dx) <= tok.cx <= (tick_xs[j + 1] - 0.22 * dx):
+                            row_iv[j] = iv_val
+                            any_iv = True
+                            placed_iv = True
+                            break
+                if not placed_iv:
+                    near_tick_parens.append((tok.cx, iv_val))
+                continue
 
             # 2. Privacy-redacted small cells (e.g., '<10', '≤5') aligned to a tick column
             if _REDACTED_RE.match(tok.text.strip()) and tok.cx >= panel_left_x - col_spacing * 0.35:
@@ -170,13 +198,38 @@ def parse_risk_table_tokens(
 
             # 4. Otherwise treat as part of the arm label on the left
             if tok.cx < tick_xs[0] - col_spacing * 0.15:
-                label_parts.append(tok.text.strip())
+                if not risk_header_re.search(tok.text):
+                    label_parts.append(tok.text.strip())
 
+        # Attach any OCR-split near-tick parenthetical tokens '(14)' to their nearest tick column's row_aux
+        for px_c, aux_v in near_tick_parens:
+            col_i = int(np.argmin(np.abs(tick_xs - px_c)))
+            if abs(tick_xs[col_i] - px_c) <= max_col_dist and row_aux[col_i] is None:
+                row_aux[col_i] = aux_v
+                any_aux = True
+
+        # Handle label-only rows (wrapped multi-line arm labels): attach to previous or next numeric row!
         if all(v is None for v in row_nr):
-            continue  # Skip non-numeric stray row (e.g., wrapped label line with no counts)
+            if label_parts:
+                frag = " ".join(label_parts).strip()
+                if row_ys and (row_cy - row_ys[-1]) <= 2.4 * eff_tol:
+                    # Continuation line directly beneath previous arm label
+                    if row_labels[-1].startswith("Arm "):
+                        row_labels[-1] = frag
+                    else:
+                        row_labels[-1] = f"{row_labels[-1]} {frag}".strip()
+                else:
+                    pending_label_parts.append((row_cy, frag))
+            continue
 
-        lbl = " ".join(label_parts).strip() or f"Arm {len(row_labels) + 1}"
+        # Prepend any pending wrapped label line directly above this numeric row
+        prefix_frags = [frag for py, frag in pending_label_parts if (row_cy - py) <= 2.6 * eff_tol]
+        pending_label_parts.clear()
+        full_label = " ".join(prefix_frags + label_parts).strip()
+        lbl = full_label or f"Arm {len(row_labels) + 1}"
+
         row_labels.append(lbl)
+        row_ys.append(row_cy)
         n_risk_matrix.append(row_nr)
         aux_matrix.append(row_aux)
         iv_matrix.append(row_iv)
@@ -195,6 +248,9 @@ def parse_risk_table_tokens(
                         f"Row '{lbl}' col {c_i} (t={tick_vals_sorted[c_i]:g}): n.risk increased ({prev_val} -> {val}) — check OCR"
                     )
                 prev_val = val
+
+    if not n_risk_matrix and not warnings:
+        warnings.append("No numeric risk-table rows detected")
 
     return ParsedRiskTable(
         timepoints=tick_vals_sorted,

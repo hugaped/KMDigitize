@@ -576,6 +576,36 @@ def _solve_tail_interval(
     return np.asarray(ev_list, dtype=np.float64), best_c
 
 
+def _pava_nonincreasing(y: np.ndarray) -> np.ndarray:
+    """Exact Pool-Adjacent-Violators (PAVA) L2 projection onto non-increasing sequences.
+
+    Unlike ``np.minimum.accumulate`` (which introduces a one-sided downward drift on noisy
+    survival curves), PAVA pools adjacent upward jumps to their mean, keeping ensemble draws
+    centered around the point estimate with zero systematic downward RMST bias.
+    """
+    arr = np.asarray(y, dtype=np.float64)
+    n = len(arr)
+    if n <= 1:
+        return arr.copy()
+    # Standard O(n) stack PAVA for non-increasing: pool whenever block_mean[top-1] < block_mean[top]
+    sums: list[float] = []
+    counts: list[int] = []
+    for val in arr:
+        sums.append(float(val))
+        counts.append(1)
+        while len(sums) >= 2 and (sums[-2] / counts[-2]) < (sums[-1] / counts[-1]):
+            s2 = sums.pop()
+            c2 = counts.pop()
+            sums[-1] += s2
+            counts[-1] += c2
+    out = np.empty(n, dtype=np.float64)
+    pos = 0
+    for s_val, cnt in zip(sums, counts):
+        out[pos : pos + cnt] = s_val / cnt
+        pos += cnt
+    return np.clip(out, 0.0, 1.0)
+
+
 def reconstruct_ipd_constrained(
     times: np.ndarray,
     survival: np.ndarray,
@@ -592,6 +622,7 @@ def reconstruct_ipd_constrained(
     arm_label: str = "Arm 1",
     curve_type: str = "survival",
     y_scale: str = "proportion",
+    start_time: Optional[float] = None,
     rng: Optional[np.random.Generator] = None,
 ) -> GuyotResult:
     """Hard-constraint censoring-aware IPD reconstruction (0.0 risk-table MAE when feasible).
@@ -600,7 +631,8 @@ def reconstruct_ipd_constrained(
     published auxiliary table counts / total events), and detected censoring ticks (never
     publication medians or HRs).
     """
-    t_s, s_vals = _prepare_curve(times, survival, curve_type=curve_type, y_scale=y_scale)
+    eff_start = float(start_time) if start_time is not None else 0.0
+    t_s, s_vals = _prepare_curve(times, survival, curve_type=curve_type, y_scale=y_scale, start_time=eff_start)
     t_max = float(t_s[-1])
     rt_warnings: list[str] = []
 
@@ -633,16 +665,20 @@ def reconstruct_ipd_constrained(
         # Keep interval_events only when input order was already monotonic
         iv_aligned = iv_raw if np.array_equal(order_r, np.arange(len(order_r))) else [None] * max(0, len(rt_raw) - 1)
 
-        # Filter out privacy-redacted None cells (merging adjacent intervals cleanly)
-        kept_indices = [idx for idx, val in enumerate(nr_sorted) if val is not None]
+        # Filter out privacy-redacted None cells AND trailing n_risk==0 strictly beyond t_max (matches guyot.py!)
+        kept_indices = [
+            idx
+            for idx, val in enumerate(nr_sorted)
+            if val is not None and (rt_sorted[idx] <= t_max + 1e-6 or int(val) > 0)
+        ]
         if not kept_indices:
             has_risk = False
             n_init = int(n_init_fallback if n_init_fallback is not None else 100)
-            rt_arr = np.array([0.0], dtype=np.float64)
+            rt_arr = np.array([eff_start], dtype=np.float64)
             nr_arr = np.array([n_init], dtype=np.int64)
             nr_mon = nr_arr.copy()
         else:
-            if len(kept_indices) < len(nr_sorted):
+            if any(v is None for v in nr_sorted):
                 rt_warnings.append("Skipped redacted (None) risk-table cells by merging adjacent intervals.")
             rt_arr = np.asarray([rt_sorted[idx] for idx in kept_indices], dtype=np.float64)
             nr_arr = np.asarray([int(nr_sorted[idx]) for idx in kept_indices], dtype=np.int64)  # type: ignore[arg-type]
@@ -668,7 +704,7 @@ def reconstruct_ipd_constrained(
                 per_int_ce.append(ce_constraint)
     else:
         n_init = int(n_init_fallback if n_init_fallback is not None else 100)
-        rt_arr = np.array([0.0], dtype=np.float64)
+        rt_arr = np.array([eff_start], dtype=np.float64)
         nr_arr = np.array([n_init], dtype=np.int64)
         nr_mon = nr_arr.copy()
 
@@ -790,7 +826,7 @@ def reconstruct_ipd_constrained(
         }
     )
 
-    refit = fit_kaplan_meier(ipd_df["time"].to_numpy(), ipd_df["status"].to_numpy())
+    refit = fit_kaplan_meier(ipd_df["time"].to_numpy(), ipd_df["status"].to_numpy(), start_time=eff_start)
     refit_idx = np.clip(np.searchsorted(refit["times"], t_s, side="right") - 1, 0, len(refit["times"]) - 1)
     s_refit = refit["survival"][refit_idx]
     diffs = np.abs(s_vals - s_refit)
@@ -831,6 +867,7 @@ def reconstruct_ipd_ensemble(
     arm_label: str = "Arm 1",
     curve_type: str = "survival",
     y_scale: str = "proportion",
+    start_time: Optional[float] = None,
     n_samples: int = 25,
     surv_jitter_sd: float = 0.002,
     landmark_times: Optional[list[float]] = None,
@@ -839,10 +876,11 @@ def reconstruct_ipd_ensemble(
 ) -> EnsembleIPDResult:
     """Generate a point estimate plus `n_samples` admissible constrained IPD realizations.
 
-    Each stochastic member perturbs within-interval censoring times AND (when
-    `surv_jitter_sd > 0`) propagates vertical digitization jitter into admissible
-    `(D_i, C_i)` splits while maintaining exact risk-table conservation.
+    Uses PAVA isotonic projection (L2-optimal, unbiased) rather than ``minimum.accumulate``
+    so vertical digitization jitter remains centered on the point estimate without downward
+    survival or RMST drift.
     """
+    eff_start = float(start_time) if start_time is not None else 0.0
     point = reconstruct_ipd_constrained(
         times=times,
         survival=survival,
@@ -859,10 +897,11 @@ def reconstruct_ipd_ensemble(
         arm_label=arm_label,
         curve_type=curve_type,
         y_scale=y_scale,
+        start_time=eff_start,
         rng=None,
     )
 
-    t_norm, s_norm = _prepare_curve(times, survival, curve_type=curve_type, y_scale=y_scale)
+    t_norm, s_norm = _prepare_curve(times, survival, curve_type=curve_type, y_scale=y_scale, start_time=eff_start)
     rng = np.random.default_rng(seed)
     members: list[GuyotResult] = []
     medians: list[float] = []
@@ -872,8 +911,13 @@ def reconstruct_ipd_ensemble(
     for _ in range(max(1, n_samples)):
         if surv_jitter_sd > 0.0 and len(s_norm) > 1:
             s_pert = s_norm.copy()
-            s_pert[1:] = np.clip(s_pert[1:] + rng.normal(0.0, surv_jitter_sd, size=len(s_norm) - 1), 0.0, 1.0)
-            s_pert = np.minimum.accumulate(s_pert)
+            # Combine mild global y-calibration jitter + local step jitter, then PAVA isotonic project (unbiased!)
+            global_shift = float(rng.normal(0.0, surv_jitter_sd * 0.5))
+            local_noise = rng.normal(0.0, surv_jitter_sd * 0.866, size=len(s_norm) - 1)
+            s_pert[1:] = np.clip(s_pert[1:] + global_shift + local_noise, 0.0, 1.0)
+            s_pert[1:] = _pava_nonincreasing(s_pert[1:])
+            s_pert[0] = s_norm[0]
+            s_pert[1:] = np.minimum(s_pert[1:], s_pert[0])
         else:
             s_pert = s_norm
 
@@ -893,10 +937,11 @@ def reconstruct_ipd_ensemble(
             arm_label=arm_label,
             curve_type="survival",
             y_scale="proportion",
+            start_time=eff_start,
             rng=rng,
         )
         members.append(res)
-        st = compute_arm_summary(res.ipd, landmark_times=landmark_times, rmst_tau=rmst_tau)
+        st = compute_arm_summary(res.ipd, landmark_times=landmark_times, rmst_tau=rmst_tau, start_time=eff_start)
         if st.median is not None:
             medians.append(st.median)
         rmsts.append(st.rmst)

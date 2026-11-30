@@ -29,6 +29,27 @@ class DecodedArmCurve:
     active_cols: np.ndarray                       # (W,) boolean mask of active curve span
     censor_px: list[tuple[float, float, float]]   # (x_px, y_px, score) snapped onto decoded curve
     uncertainty_cols: list[int] = field(default_factory=list)
+    dec_h: Optional[int] = None                   # Decoder vertical grid height (set by decode_monotonic_step_curve)
+    censor_counts: list[int] = field(default_factory=list)  # Multiplicity >= 1 per snapped censoring peak
+
+
+def _dominant_active_span(active: np.ndarray, max_gap_cols: int = 12) -> Optional[tuple[int, int]]:
+    """Find the longest contiguous active span after bridging short gaps <= max_gap_cols."""
+    idx = np.where(active)[0]
+    if len(idx) < 2:
+        return None
+    runs: list[list[int]] = [[int(idx[0]), int(idx[0])]]
+    for c in idx[1:]:
+        ci = int(c)
+        if ci - runs[-1][1] <= max_gap_cols + 1:
+            runs[-1][1] = ci
+        else:
+            runs.append([ci, ci])
+    # Pick the run with the largest number of active pixels (ties broken by span length)
+    best = max(runs, key=lambda r: (int(np.sum(active[r[0] : r[1] + 1])), r[1] - r[0]))
+    if best[1] - best[0] < 1:
+        return None
+    return best[0], best[1]
 
 
 def decode_monotonic_step_curve(
@@ -59,11 +80,17 @@ def decode_monotonic_step_curve(
     nll = -np.log(p)  # (H, W) unary negative log-likelihood
 
     active = np.asarray(exist_prob, dtype=np.float64) >= exist_thresh
-    active_idx = np.where(active)[0]
-    if len(active_idx) < 2:
-        return DecodedArmCurve(steps_px=[], y_per_col=np.zeros(W), active_cols=np.zeros(W, dtype=bool), censor_px=[])
+    span = _dominant_active_span(active, max_gap_cols=12)
+    if span is None:
+        return DecodedArmCurve(
+            steps_px=[],
+            y_per_col=np.zeros(W),
+            active_cols=np.zeros(W, dtype=bool),
+            censor_px=[],
+            dec_h=H,
+        )
 
-    x0, x1 = int(active_idx[0]), int(active_idx[-1])
+    x0, x1 = span
     span_w = x1 - x0 + 1
     active_span = np.zeros(W, dtype=bool)
     active_span[x0 : x1 + 1] = True
@@ -173,6 +200,8 @@ def decode_monotonic_step_curve(
         active_cols=active_span,
         censor_px=[],
         uncertainty_cols=uncertain_cols,
+        dec_h=H,
+        censor_counts=[],
     )
 
 
@@ -182,8 +211,15 @@ def extract_and_snap_censoring_peaks(
     peak_thresh: float = 0.35,
     nms_size: int = 5,
     max_snap_dist_px: float = 8.0,
+    censor_dens: Optional[np.ndarray] = None,
+    dens_radius_px: int = 7,
 ) -> list[tuple[float, float, float]]:
-    """Find 2D local peaks in censoring heatmap and snap them onto the decoded arm curve."""
+    """Find 2D local peaks in censoring heatmap, snap onto decoded curve, and estimate multiplicity.
+
+    When ``censor_dens`` (the integral count density map) is supplied, nearby density mass is
+    assigned to its nearest snapped peak via Voronoi partitioning within ``dens_radius_px``
+    so fused censoring clusters recover exact multiplicity (> 1) without double-counting.
+    """
     hm = np.asarray(censor_hm, dtype=np.float64)
     if hm.ndim == 3:
         hm = hm[0]
@@ -198,7 +234,34 @@ def extract_and_snap_censoring_peaks(
         if abs(float(y) - curve_y) <= max_snap_dist_px:
             snapped.append((float(x), curve_y, float(hm[y, x])))
 
+    counts = [1] * len(snapped)
+    if censor_dens is not None and snapped:
+        dens = np.asarray(censor_dens, dtype=np.float64)
+        if dens.ndim == 3:
+            dens = dens[0]
+        dh, dw = dens.shape
+        px_arr = np.array([p[0] for p in snapped], dtype=np.float64)
+        py_arr = np.array([p[1] for p in snapped], dtype=np.float64)
+        accum = np.zeros(len(snapped), dtype=np.float64)
+        r = max(1, int(dens_radius_px))
+        r2 = float(r * r)
+        # Iterate over non-negligible density pixels near any peak
+        for k in range(len(snapped)):
+            cx, cy = int(round(px_arr[k])), int(round(py_arr[k]))
+            x0, x1 = max(0, cx - r), min(dw, cx + r + 1)
+            y0, y1 = max(0, cy - r), min(dh, cy + r + 1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            yy, xx = np.mgrid[y0:y1, x0:x1]
+            # Compare distance to peak k against all peaks so each pixel contributes only to nearest peak
+            d2_all = (xx[:, :, None] - px_arr[None, None, :]) ** 2 + (yy[:, :, None] - py_arr[None, None, :]) ** 2
+            nearest = np.argmin(d2_all, axis=2)
+            own = (nearest == k) & (d2_all[:, :, k] <= r2)
+            accum[k] = float(np.sum(dens[y0:y1, x0:x1][own]))
+        counts = [max(1, int(round(v))) for v in accum]
+
     decoded.censor_px = snapped
+    decoded.censor_counts = counts
     return snapped
 
 
@@ -209,21 +272,28 @@ def refine_plateaus_fullres(
     curve_type: Literal["survival", "cuminc"] = "survival",
     search_radius_px: int = 3,
     min_plateau_width_px: int = 8,
+    dec_h: Optional[int] = None,
 ) -> list[tuple[float, float]]:
-    """Hybrid full-resolution plateau refinement: snap clean decoded plateaus onto original pixels!
+    """Hybrid full-resolution plateau refinement: snap clean decoded plateaus onto original pixels.
 
-    Maps decoded panel-space step vertices into the original unscaled full-resolution panel crop
-    (orig_h, orig_w, 3), and on each clean non-uncertain horizontal plateau refines y to the exact
-    intensity/colour-matched vertical centerline within +-search_radius_px.
+    Maps decoded panel-space step vertices ``(dec_w, dec_h)`` into the original unscaled
+    full-resolution panel crop ``(orig_h, orig_w, 3)`` using BOTH horizontal ``sx`` AND
+    vertical ``sy`` scaling, then refines clean horizontal plateaus to the intensity/colour
+    centerline within ``+-search_radius_px``.
     """
     orig_h, orig_w = orig_panel_rgb.shape[:2]
     dec_w = len(decoded.y_per_col)
     if dec_w == 0 or not decoded.steps_px:
         return []
 
+    if dec_h is not None:
+        eff_dec_h = int(dec_h)
+    elif decoded.dec_h is not None and decoded.dec_h > 0:
+        eff_dec_h = int(decoded.dec_h)
+    else:
+        eff_dec_h = orig_h if dec_w == orig_w else 512
     sx = float(orig_w) / float(dec_w)
-    # Estimate dec_h from active y bounds? Caller passes panel RGB; we scale x & y linearly from normalized coords
-    # Note: callers passing decoded coords in original panel pixels set dec_w == orig_w and scale == 1.0
+    sy = float(orig_h) / float(eff_dec_h)
     uncertain_set = set(decoded.uncertainty_cols)
 
     # Build a dark/colour affinity image (higher = more likely to be this curve's stroke!)
@@ -243,7 +313,7 @@ def refine_plateaus_fullres(
         x_end_dec = decoded.steps_px[i + 1][0] if i + 1 < n_pts else x_start_dec
         x0 = max(0, int(round(x_start_dec * sx)))
         x1 = min(orig_w - 1, int(round(x_end_dec * sx)))
-        y_est = float(y_dec)
+        y_est = float(np.clip(float(y_dec) * sy, 0.0, float(orig_h - 1)))
 
         # Skip refinement on short jumps or uncertain/occluded plateaus
         is_uncertain = any(c in uncertain_set for c in range(int(x_start_dec), int(x_end_dec) + 1))

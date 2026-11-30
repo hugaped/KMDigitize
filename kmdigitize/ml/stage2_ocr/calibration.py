@@ -92,10 +92,10 @@ def _fit_ransac_huber_1d(
     val: np.ndarray,
     expected_sign: int,
     inlier_tol_px: float = 2.5,
-) -> tuple[float, float, float, int]:
+) -> tuple[float, float, float, np.ndarray, bool]:
     """Robust 1D linear fit val = slope * px + intercept with sign constraint.
 
-    Returns (slope, intercept, mean_residual_px, n_inliers).
+    Returns ``(slope, intercept, mean_residual_px, inlier_mask, used_fallback_ols)``.
     """
     n = len(px)
     if n < 2:
@@ -125,9 +125,11 @@ def _fit_ransac_huber_1d(
                 best_err = med_err
                 best_inliers = inliers
 
+    used_fallback = False
     if best_count < 2:
-        # Fallback to plain OLS on all points
+        # Fallback to plain OLS on all points (flagged loudly for caller!)
         best_inliers = np.ones(n, dtype=bool)
+        used_fallback = True
 
     px_in = px[best_inliers]
     val_in = val[best_inliers]
@@ -145,7 +147,7 @@ def _fit_ransac_huber_1d(
         w = np.where(resid_px <= 1.0, 1.0, 1.0 / np.maximum(resid_px, 1e-6))
 
     final_resid_px = float(np.mean(np.abs((val_in - intercept) / slope - px_in))) if abs(slope) > 1e-12 else 999.0
-    return slope, intercept, final_resid_px, int(best_inliers.sum())
+    return slope, intercept, final_resid_px, best_inliers, used_fallback
 
 
 def calibrate_axes(
@@ -171,12 +173,36 @@ def calibrate_axes(
             pct_flags.append(has_p)
 
     # Image x increases right (+1); image y increases downward so survival decreases (+y_px -> -1)
-    xs, xi, x_res, x_in = _fit_ransac_huber_1d(np.asarray(x_px_list), np.asarray(x_val_list), expected_sign=+1)
-    ys, yi, y_res, y_in = _fit_ransac_huber_1d(np.asarray(y_px_list), np.asarray(y_val_list), expected_sign=-1)
+    xs, xi, x_res, x_mask, x_fb = _fit_ransac_huber_1d(np.asarray(x_px_list), np.asarray(x_val_list), expected_sign=+1)
+    ys, yi, y_res, y_mask, y_fb = _fit_ransac_huber_1d(np.asarray(y_px_list), np.asarray(y_val_list), expected_sign=-1)
+    x_in = int(x_mask.sum())
+    y_in = int(y_mask.sum())
 
-    max_y = max(y_val_list) if y_val_list else 1.0
-    y_scale = "percent" if (any(pct_flags) or max_y > 1.5) else "proportion"
+    # H3: Compute y_scale strictly over RANSAC INLIERS so a rejected OCR outlier (e.g. '1.0' -> '10')
+    # cannot flip a [0, 1] proportion axis into 'percent'!
+    y_inlier_vals = [v for v, ok in zip(y_val_list, y_mask.tolist()) if ok]
+    y_inlier_pcts = [p for p, ok in zip(pct_flags, y_mask.tolist()) if ok]
+    max_y = max(y_inlier_vals) if y_inlier_vals else 1.0
+    y_scale = "percent" if (any(y_inlier_pcts) or max_y > 1.5) else "proportion"
 
+    # Detect broken y-axis (lone 0 tick rejected below a tight linear upper scale, e.g. 0 // 50..100)
+    y_outlier_vals = [v for v, ok in zip(y_val_list, y_mask.tolist()) if not ok]
+    if (
+        len(y_outlier_vals) == 1
+        and abs(y_outlier_vals[0]) <= 1e-6
+        and y_in >= 3
+        and min(y_inlier_vals) > 0.15 * max(max_y, 1.0)
+        and y_res <= 1.5
+    ):
+        warnings.append(
+            f"Broken y-axis detected (0 tick below break excluded; linear calibration on upper ticks "
+            f"{min(y_inlier_vals):g}..{max_y:g})"
+        )
+
+    if x_fb or xs <= 0:
+        warnings.append("X-axis RANSAC fallback or non-positive slope — review x-axis ticks manually")
+    if y_fb or ys >= 0:
+        warnings.append("Y-axis RANSAC fallback or non-negative slope — review y-axis ticks manually")
     if x_res > 1.5:
         warnings.append(f"High x-axis calibration residual ({x_res:.2f} px) — review x-axis ticks")
     if y_res > 1.5:
