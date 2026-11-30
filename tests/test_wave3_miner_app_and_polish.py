@@ -319,11 +319,56 @@ def test_ux_shared_landmarks_crop_seed_calibration_and_invert_hr() -> None:
     lm_keys_1 = list(state.direct_curve_summaries[1].landmarks.keys())
     assert lm_keys_0 == lm_keys_1 and len(lm_keys_0) >= 2, f"Landmarks differed between arms: {lm_keys_0} vs {lm_keys_1}"
 
-    # 2. Calibration visual overlay renders cleanly
+    # 2. Zoomable/pannable Plotly calibration plot + static PNG overlay both render cleanly
+    from kmdigitize.app import (
+        _make_clickable_plotly_image,
+        build_calibration_plotly_figure,
+        update_pairwise_reference_arm,
+    )
+
     cal_im = render_calibration_overlay(state)
     assert cal_im.width > 100 and cal_im.height > 100
+    cal_fig = build_calibration_plotly_figure(state)
+    assert cal_fig.layout.dragmode == "zoom"
+    assert len(cal_fig.data) >= 3  # Image + X-ticks + Y-ticks
 
-    # 3. Click-and-drag Plotly box crop & magnified PIL crop helper
+    # 3. Locked seed-picker Plotly figure disables zoom/pan/box
+    seed_fig = _make_clickable_plotly_image(img, dragmode=False, grid_nx=10, grid_ny=8, lock_view=True)
+    assert seed_fig.layout.dragmode is False
+    assert seed_fig.layout.xaxis.fixedrange is True
+    assert seed_fig.layout.yaxis.fixedrange is True
+
+    # 4. Reference-arm switching updates BOTH Cox HRs and Log-rank statistics across 3 arms
+    arm_mid = ExtractedArm(
+        arm_id=2, label="Mid Arm", steps_px=[(20.0, 20.0), (220.0, 75.0)],
+        times=np.array([0.0, 28.0]), values=np.array([1.0, 0.48]),
+    )
+    rt3 = ParsedRiskTable(
+        timepoints=[0.0, 12.0, 24.0],
+        row_labels=["Short Arm", "Long Arm", "Mid Arm"],
+        n_risk_matrix=[[100, 75, 50], [100, 60, 25], [100, 68, 38]],
+    )
+    state3 = DigitizationState(
+        source_path=Path("test3.png"),
+        source_kind="raster_ml",
+        image=img,
+        calibration=calib,
+        risk_table=rt3,
+        extracted_arms=[arm_short, arm_long, arm_mid],
+    )
+    pipe.recompute_from_edits(state3, risk_table=rt3)
+    assert state3.pairwise_comparisons[0].ref_arm_id == 0
+    hr_1_vs_0 = next(c.hazard_ratio for c in state3.pairwise_comparisons if c.comp_arm_id == 1)
+    lr_1_vs_0 = next(c.logrank_chi2 for c in state3.pairwise_comparisons if c.comp_arm_id == 1)
+    update_pairwise_reference_arm(state3, ref_arm_id=1)
+    assert all(c.ref_arm_id == 1 for c in state3.pairwise_comparisons)
+    c_0_vs_1 = next(c for c in state3.pairwise_comparisons if c.comp_arm_id == 0)
+    c_2_vs_1 = next(c for c in state3.pairwise_comparisons if c.comp_arm_id == 2)
+    assert abs(c_0_vs_1.hazard_ratio - (1.0 / hr_1_vs_0)) < 1e-3
+    assert abs(c_0_vs_1.logrank_chi2 - lr_1_vs_0) < 1e-6
+    assert c_2_vs_1.logrank_chi2 >= 0.0 and c_2_vs_1.hazard_ratio > 0.0
+
+    # 5. Click-and-drag Plotly box crop & magnified PIL crop helper
     ev_box = {"selection": {"box": [{"x": [100.0, 400.0], "y": [50.0, 250.0]}], "points": []}}
     frac = extract_box_crop_from_plotly_event(ev_box, img_w=500, img_h=500)
     assert frac == (0.2, 0.1, 0.8, 0.5)

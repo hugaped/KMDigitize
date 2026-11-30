@@ -30,6 +30,7 @@ from kmdigitize.pipeline import (
     export_outputs,
     render_qc_overlay,
 )
+from kmdigitize.reconstruction.stats import compute_study_summary
 
 OVERLAY_PALETTE = ["#E63946", "#1D3557", "#2A9D8F", "#F4A261", "#7B2CBF", "#264653"]
 
@@ -170,6 +171,141 @@ def render_calibration_overlay(state: DigitizationState) -> Image.Image:
     buf = np.asarray(fig.canvas.buffer_rgba())[:, :, :3].copy()
     plt.close(fig)
     return Image.fromarray(buf, mode="RGB")
+
+
+def build_calibration_plotly_figure(state: DigitizationState) -> Any:
+    """Build an interactive, zoomable & pannable Plotly axis-calibration inspection plot."""
+    import plotly.graph_objects as go
+
+    img_arr = np.asarray(state.image.convert("RGB"))
+    h, w = img_arr.shape[:2]
+    panel = state.layout.plot_panel if state.layout is not None else None
+    spine_x_y = state.spine.x_spine_y if state.spine is not None else (panel.y2 if panel else h * 0.8)
+    spine_y_x = state.spine.y_spine_x if state.spine is not None else (panel.x1 if panel else w * 0.12)
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Image(
+            z=img_arr,
+            hovertemplate="Image pixel: x=%{x:.0f} px, y=%{y:.0f} px<extra></extra>",
+        )
+    )
+
+    shapes: list[dict[str, Any]] = []
+    x_pxs, x_ys, x_txts, x_hovers = [], [], [], []
+    for obs in state.x_ticks_obs:
+        if obs.parsed_value is None:
+            continue
+        shapes.append(
+            {
+                "type": "line",
+                "x0": obs.px,
+                "x1": obs.px,
+                "y0": 0,
+                "y1": h,
+                "line": {"color": "rgba(0, 180, 216, 0.55)", "width": 1, "dash": "dot"},
+            }
+        )
+        x_pxs.append(float(obs.px))
+        x_ys.append(float(spine_x_y))
+        x_txts.append(f"{obs.parsed_value:g}")
+        x_hovers.append(f"X-tick: value={obs.parsed_value:g}<br>px={obs.px:.1f} px (raw: '{obs.raw_text}')")
+
+    if x_pxs:
+        fig.add_trace(
+            go.Scatter(
+                x=x_pxs,
+                y=x_ys,
+                mode="markers+text",
+                name="X-ticks (Time)",
+                text=x_txts,
+                textposition="bottom center",
+                textfont={"size": 11, "color": "#B51700"},
+                marker={"size": 10, "color": "#E76F51", "line": {"width": 1.5, "color": "#FFFFFF"}},
+                hovertext=x_hovers,
+                hovertemplate="%{hovertext}<extra></extra>",
+            )
+        )
+
+    y_xs, y_pxs, y_txts, y_hovers = [], [], [], []
+    for obs in state.y_ticks_obs:
+        if obs.parsed_value is None:
+            continue
+        shapes.append(
+            {
+                "type": "line",
+                "x0": 0,
+                "x1": w,
+                "y0": obs.px,
+                "y1": obs.px,
+                "line": {"color": "rgba(155, 93, 229, 0.50)", "width": 1, "dash": "dot"},
+            }
+        )
+        y_xs.append(float(spine_y_x))
+        y_pxs.append(float(obs.px))
+        y_txts.append(f"{obs.parsed_value:g}")
+        y_hovers.append(f"Y-tick: value={obs.parsed_value:g}<br>px={obs.px:.1f} px (raw: '{obs.raw_text}')")
+
+    if y_pxs:
+        fig.add_trace(
+            go.Scatter(
+                x=y_xs,
+                y=y_pxs,
+                mode="markers+text",
+                name="Y-ticks (Survival / Incidence)",
+                text=y_txts,
+                textposition="middle left",
+                textfont={"size": 11, "color": "#11645A"},
+                marker={"size": 10, "color": "#2A9D8F", "line": {"width": 1.5, "color": "#FFFFFF"}},
+                hovertext=y_hovers,
+                hovertemplate="%{hovertext}<extra></extra>",
+            )
+        )
+
+    disp_h = int(np.clip(round(h * (780.0 / max(w, 1))) + 40, 380, 620))
+    fig.update_layout(
+        shapes=shapes,
+        margin={"l": 45, "r": 12, "t": 34, "b": 40},
+        height=disp_h,
+        xaxis={
+            "title": "Image X (pixels)",
+            "range": [0, w],
+            "showgrid": False,
+            "constrain": "domain",
+        },
+        yaxis={
+            "title": "Image Y (pixels)",
+            "range": [h, 0],
+            "showgrid": False,
+            "scaleanchor": "x",
+            "scaleratio": 1,
+        },
+        dragmode="zoom",
+        hovermode="closest",
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.01, "xanchor": "left", "x": 0},
+    )
+    return fig
+
+
+def update_pairwise_reference_arm(
+    state: DigitizationState,
+    ref_arm_id: int,
+    landmark_times: Optional[list[float]] = None,
+) -> None:
+    """Recompute pairwise Cox HR & Log-rank statistics against ``ref_arm_id`` directly from existing IPD (<15ms)."""
+    if state.ipd_constrained is None or state.ipd_constrained.empty:
+        return
+    eff_lms = landmark_times
+    if eff_lms is None and state.direct_curve_summaries:
+        eff_lms = sorted(state.direct_curve_summaries[0].landmarks.keys())
+    arm_stats, comps = compute_study_summary(
+        state.ipd_constrained,
+        landmark_times=eff_lms,
+        ref_arm_id=int(ref_arm_id),
+        start_time=state.start_time,
+    )
+    state.arm_summaries = arm_stats
+    state.pairwise_comparisons = comps
 
 
 def extract_box_crop_from_plotly_event(
@@ -408,13 +544,14 @@ def load_pdf_preview(pdf_bytes: bytes, page_index: int, dpi: int = 160) -> tuple
 
 def _make_clickable_plotly_image(
     img: Image.Image,
-    dragmode: str,
+    dragmode: Any,
     grid_nx: int,
     grid_ny: int,
     x_bounds: Optional[tuple[float, float]] = None,
     y_bounds: Optional[tuple[float, float]] = None,
     marker_xy: Optional[tuple[float, float]] = None,
     max_height: int = 580,
+    lock_view: bool = False,
 ) -> Any:
     """Build an interactive offline Plotly figure over ``img`` with an SVG clickable/box-selectable grid (<1000 pts)."""
     import plotly.graph_objects as go
@@ -429,7 +566,7 @@ def _make_clickable_plotly_image(
     gxx, gyy = np.meshgrid(gx, gy)
 
     fig = go.Figure()
-    fig.add_trace(go.Image(z=arr))
+    fig.add_trace(go.Image(z=arr, hoverinfo="skip"))
     fig.add_trace(
         go.Scatter(
             x=gxx.ravel(),
@@ -476,11 +613,25 @@ def _make_clickable_plotly_image(
     fig.update_layout(
         margin={"l": 0, "r": 0, "t": 8, "b": 0},
         height=disp_h,
-        xaxis={"showgrid": False, "range": [0, img_w], "constrain": "domain", "visible": False},
-        yaxis={"showgrid": False, "range": [img_h, 0], "scaleanchor": "x", "scaleratio": 1, "visible": False},
-        dragmode=dragmode,
+        xaxis={
+            "showgrid": False,
+            "range": [0, img_w],
+            "constrain": "domain",
+            "visible": False,
+            "fixedrange": bool(lock_view),
+        },
+        yaxis={
+            "showgrid": False,
+            "range": [img_h, 0],
+            "scaleanchor": "x",
+            "scaleratio": 1,
+            "visible": False,
+            "fixedrange": bool(lock_view),
+        },
+        dragmode=False if lock_view else dragmode,
         hovermode="closest",
         clickmode="event+select",
+        showlegend=False,
     )
     return fig
 
@@ -544,9 +695,24 @@ def run_streamlit_app() -> None:
     st.session_state.setdefault("km_seed_nonce", 0)
     st.session_state.setdefault("km_seed_feedback", None)
     st.session_state.setdefault("km_ref_arm_id", None)
+    st.session_state.setdefault("km_state_rev", 0)
+
+    def _bump_state_rev() -> None:
+        st.session_state["km_state_rev"] = int(st.session_state.get("km_state_rev", 0)) + 1
 
     def _clear_all_session(reset_uploader: bool = True) -> None:
-        for k in ("km_state", "km_elapsed", "km_opts", "km_seed_feedback"):
+        for k in (
+            "km_state",
+            "km_elapsed",
+            "km_opts",
+            "km_seed_feedback",
+            "km_cached_qc_rev",
+            "km_cached_qc_img",
+            "km_cached_zip_rev",
+            "km_cached_zip_bundle",
+            "km_cached_seed_base_rev",
+            "km_cached_seed_base_img",
+        ):
             st.session_state.pop(k, None)
         st.session_state["km_crop_frac"] = None
         st.session_state["km_crop_nonce"] += 1
@@ -556,6 +722,7 @@ def run_streamlit_app() -> None:
         st.session_state["km_pending_action"] = None
         st.session_state["km_ref_arm_id"] = None
         st.session_state["km_source_sig"] = None
+        _bump_state_rev()
         if reset_uploader:
             st.session_state["uploader_nonce"] += 1
 
@@ -649,6 +816,7 @@ def run_streamlit_app() -> None:
             st.session_state["km_pdf_page"] = 0
             st.session_state["km_ref_arm_id"] = None
             st.session_state["km_source_sig"] = source_sig
+            _bump_state_rev()
 
         use_vector_fastpath = True
         if is_pdf:
@@ -865,6 +1033,7 @@ def run_streamlit_app() -> None:
         st.session_state["km_ref_arm_id"] = (
             state.pairwise_comparisons[0].ref_arm_id if state.pairwise_comparisons else None
         )
+        _bump_state_rev()
         st.session_state["km_pending_action"] = None
         st.rerun()
 
@@ -966,8 +1135,12 @@ def run_streamlit_app() -> None:
             for w in state.warnings:
                 st.warning(w)
 
-    # Always-visible closed-loop QC overlay with clear legend explanation
-    qc_img = render_qc_overlay(state)
+    # Always-visible closed-loop QC overlay (cached per state revision so UI clicks never re-render Matplotlib!)
+    cur_rev = int(st.session_state.get("km_state_rev", 0))
+    if st.session_state.get("km_cached_qc_rev") != cur_rev or "km_cached_qc_img" not in st.session_state:
+        st.session_state["km_cached_qc_img"] = render_qc_overlay(state)
+        st.session_state["km_cached_qc_rev"] = cur_rev
+    qc_img = st.session_state["km_cached_qc_img"]
     st.image(qc_img, use_container_width=True)
     st.caption(
         "**How to read this QC plot:** Coloured **solid lines** (+ marks) are the digitized KM curves and censoring ticks. "
@@ -1005,7 +1178,6 @@ def run_streamlit_app() -> None:
                             f"t = {float(np.min(new_arm.times)):.1f}–{float(np.max(new_arm.times)):.1f}) in {dt_seed:.1f}s.",
                         )
                     else:
-                        # Remove empty trace so it doesn't clutter the arm list
                         state.extracted_arms.pop()
                         st.session_state["km_seed_feedback"] = (
                             "warning",
@@ -1013,6 +1185,7 @@ def run_streamlit_app() -> None:
                             "try clicking directly on a clean, unoccluded segment of the missed curve.",
                         )
                 sbox.update(label=f"Seed trace finished ({dt_seed:.1f}s)", state="complete")
+        _bump_state_rev()
         st.session_state["km_pending_action"] = None
         st.session_state["km_pending_seed_xy"] = None
         st.rerun()
@@ -1097,23 +1270,6 @@ def run_streamlit_app() -> None:
                     if n_val > 0:
                         new_n_overrides[arm.arm_id] = int(n_val)
 
-            ref_choices = [(-1, "Auto (first arm with events)")] + [
-                (a.arm_id, f"Arm {a.arm_id + 1}: {new_labels.get(a.arm_id, a.label)}")
-                for a in state.extracted_arms
-                if a.arm_id not in drop_ids
-            ]
-            ref_ids = [c[0] for c in ref_choices]
-            ref_lbls = [c[1] for c in ref_choices]
-            saved_ref = st.session_state.get("km_ref_arm_id")
-            default_ref_idx = ref_ids.index(saved_ref) if saved_ref in ref_ids else 0
-            ref_sel = st.selectbox(
-                "Reference Arm for Cox Hazard Ratios (denominator; HR < 1 favors Comparator)",
-                options=ref_lbls,
-                index=default_ref_idx,
-            )
-            ref_arm_id_val = ref_ids[ref_lbls.index(ref_sel)]
-            ref_arm_id_arg = None if ref_arm_id_val < 0 else ref_arm_id_val
-
             apply_arms = st.form_submit_button("Apply Arm & Label Edits (<1s)", type="primary")
 
         if apply_arms:
@@ -1121,19 +1277,27 @@ def run_streamlit_app() -> None:
             for aid in list(state.n_init_overrides.keys()):
                 if aid not in new_n_overrides:
                     state.n_init_overrides.pop(aid, None)
-            st.session_state["km_ref_arm_id"] = ref_arm_id_arg
+            # Clear saved ref_arm_id if that arm was dropped; otherwise keep default/selected ref arm
+            cur_ref = st.session_state.get("km_ref_arm_id")
+            if cur_ref in drop_ids:
+                cur_ref = None
+                st.session_state["km_ref_arm_id"] = None
             pipe.recompute_from_edits(
                 state,
                 arm_labels=new_labels,
                 arm_to_risk_row=new_mapping,
                 n_init_overrides=new_n_overrides if new_n_overrides else None,
                 drop_arm_ids=drop_ids if drop_ids else None,
-                ref_arm_id=ref_arm_id_arg,
+                ref_arm_id=cur_ref,
                 compare_guyot=bool(opts.get("compare_guyot", False)),
                 run_ensemble=bool(opts.get("run_ensemble", False)),
                 ensemble_samples=int(opts.get("ensemble_samples", 25)),
                 landmark_times=opts.get("landmark_times"),
             )
+            st.session_state["km_ref_arm_id"] = (
+                state.pairwise_comparisons[0].ref_arm_id if state.pairwise_comparisons else None
+            )
+            _bump_state_rev()
             st.session_state["km_elapsed"] = time.perf_counter() - t_ed
             st.rerun()
 
@@ -1181,21 +1345,34 @@ def run_streamlit_app() -> None:
                 ensemble_samples=int(opts.get("ensemble_samples", 25)),
                 landmark_times=opts.get("landmark_times"),
             )
+            _bump_state_rev()
             st.session_state["km_elapsed"] = time.perf_counter() - t_ed
             st.rerun()
 
     # ------------------------------------------------------------------
-    # TAB 3: Visual Axis Calibration Check & Editor
+    # TAB 3: Visual Axis Calibration Check & Editor (Zoomable & Pannable!)
     # ------------------------------------------------------------------
     with tab_axes:
         st.subheader("Visual Axis Calibration Check & Editor")
         st.markdown(
-            "1. **Check the dots below:** Orange dots should sit squarely on the **X-axis tick marks** and green dots on the **Y-axis tick marks**, matching the printed numbers.\n"
+            "1. **Inspect & zoom:** Drag a box to **zoom in**, scroll to zoom, switch to **Pan** in the top-right toolbar, or double-click to reset. "
+            "Orange dots should sit squarely on **X-axis tick marks** and green dots on **Y-axis tick marks**, matching the printed numbers.\n"
             "2. **Fix an OCR misread:** Change the **`value`** cell in the table (leave **`px`** unchanged).\n"
-            "3. **Add or remove a tick:** Delete a bad row, or add a missing tick using pixel coordinates read from the image's pixel rulers, then click **Recalibrate Axes & Recompute**."
+            "3. **Add or remove a tick:** Delete a bad row, or hover over a missing tick mark to read its exact `(x, y)` pixel coordinate and add a row, then click **Recalibrate Axes & Recompute**."
         )
-        cal_vis = render_calibration_overlay(state)
-        st.image(cal_vis, use_container_width=True)
+        try:
+            cal_fig = build_calibration_plotly_figure(state)
+            st.plotly_chart(
+                cal_fig,
+                use_container_width=True,
+                config={
+                    "scrollZoom": True,
+                    "displayModeBar": True,
+                    "modeBarButtonsToRemove": ["select2d", "lasso2d", "toImage"],
+                },
+            )
+        except Exception:
+            st.image(render_calibration_overlay(state), use_container_width=True)
 
         if cal is not None:
             st.caption(
@@ -1238,18 +1415,46 @@ def run_streamlit_app() -> None:
                     ensemble_samples=int(opts.get("ensemble_samples", 25)),
                     landmark_times=opts.get("landmark_times"),
                 )
+                _bump_state_rev()
                 st.session_state["km_elapsed"] = time.perf_counter() - t_ed
                 st.rerun()
 
     # ------------------------------------------------------------------
-    # TAB 4: Single-Click Missed-Curve Seeding (Runs ONLY 1 Stage 3 Call)
+    # TAB 4: Instant Single-Click Missed-Curve Seeding (@st.fragment + Red Crosshair Cursor)
     # ------------------------------------------------------------------
     with tab_seed:
         st.subheader("Add a Missed Curve via Single-Click Seed")
         st.caption(
             "1. **Click directly on any clean segment of the missed curve** on the plot below (already-traced curves are shown "
-            "in colour so you can see what's missing). The red crosshair will snap to your click.\n"
+            "in colour so you can see what's missing). The red crosshair snaps immediately to your click.\n"
             "2. Click **Trace Curve at Seed Point** — runs a single Stage 3 Pass-2 trace (~3–5 s) without re-running Stage 1 or OCR."
+        )
+
+        # Scoped inline-SVG bright red crosshair hover cursor strictly on the seed picker canvas (100% offline!)
+        red_cross_svg = (
+            "data:image/svg+xml;utf8,"
+            "%3Csvg xmlns='http://www.w3.org/2000/svg' width='28' height='28' viewBox='0 0 28 28'%3E"
+            "%3Cline x1='14' y1='2' x2='14' y2='26' stroke='%23FFFFFF' stroke-width='4.5'/%3E"
+            "%3Cline x1='2' y1='14' x2='26' y2='14' stroke='%23FFFFFF' stroke-width='4.5'/%3E"
+            "%3Cline x1='14' y1='2' x2='14' y2='26' stroke='%23E63946' stroke-width='2.4'/%3E"
+            "%3Cline x1='2' y1='14' x2='26' y2='14' stroke='%23E63946' stroke-width='2.4'/%3E"
+            "%3Ccircle cx='14' cy='14' r='4.5' fill='none' stroke='%23E63946' stroke-width='1.5'/%3E"
+            "%3C/svg%3E"
+        )
+        st.markdown(
+            f"""
+            <style>
+            .st-key-km_seed_canvas_wrap .js-plotly-plot,
+            .st-key-km_seed_canvas_wrap .js-plotly-plot svg,
+            .st-key-km_seed_canvas_wrap .js-plotly-plot .nsewdrag,
+            .st-key-km_seed_canvas_wrap .js-plotly-plot .drag,
+            .st-key-km_seed_canvas_wrap .js-plotly-plot .cursor-pointer,
+            .st-key-km_seed_canvas_wrap .js-plotly-plot .cursor-crosshair {{
+                cursor: url("{red_cross_svg}") 14 14, crosshair !important;
+            }}
+            </style>
+            """,
+            unsafe_allow_html=True,
         )
 
         fb = st.session_state.get("km_seed_feedback")
@@ -1259,91 +1464,99 @@ def run_streamlit_app() -> None:
             else:
                 st.warning(fb[1])
 
-        img_w, img_h = state.image.size
-        panel = state.layout.plot_panel if state.layout is not None else None
-        default_sx = float(panel.x1 + 0.55 * panel.width) if panel else img_w * 0.5
-        default_sy = float(panel.y1 + 0.50 * panel.height) if panel else img_h * 0.5
+        # Cache the drawn traced-curves base image once per state revision
+        if st.session_state.get("km_cached_seed_base_rev") != cur_rev or "km_cached_seed_base_img" not in st.session_state:
+            sb_im = state.image.convert("RGB").copy()
+            draw_s = ImageDraw.Draw(sb_im)
+            for idx, arm in enumerate(state.extracted_arms):
+                if len(arm.steps_px) >= 2:
+                    hex_c = OVERLAY_PALETTE[idx % len(OVERLAY_PALETTE)].lstrip("#")
+                    rgb_c = (int(hex_c[0:2], 16), int(hex_c[2:4], 16), int(hex_c[4:6], 16))
+                    poly: list[tuple[float, float]] = []
+                    for j in range(len(arm.steps_px)):
+                        x_j, y_j = arm.steps_px[j]
+                        if j > 0:
+                            poly.append((x_j, arm.steps_px[j - 1][1]))
+                        poly.append((x_j, y_j))
+                    draw_s.line(poly, fill=rgb_c, width=2)
+            st.session_state["km_cached_seed_base_img"] = sb_im
+            st.session_state["km_cached_seed_base_rev"] = cur_rev
+        seed_base = st.session_state["km_cached_seed_base_img"]
 
-        saved_seed = st.session_state.get("km_seed_xy")
-        cur_sx = float(saved_seed[0]) if saved_seed else default_sx
-        cur_sy = float(saved_seed[1]) if saved_seed else default_sy
+        @st.fragment
+        def _seed_picker_fragment() -> None:
+            img_w, img_h = state.image.size
+            panel = state.layout.plot_panel if state.layout is not None else None
+            default_sx = float(panel.x1 + 0.55 * panel.width) if panel else img_w * 0.5
+            default_sy = float(panel.y1 + 0.50 * panel.height) if panel else img_h * 0.5
 
-        # Show the original image with already-traced curves lightly drawn (using same pixel coords as state.image!)
-        seed_base = state.image.convert("RGB").copy()
-        draw_s = ImageDraw.Draw(seed_base)
-        for idx, arm in enumerate(state.extracted_arms):
-            if len(arm.steps_px) >= 2:
-                hex_c = OVERLAY_PALETTE[idx % len(OVERLAY_PALETTE)].lstrip("#")
-                rgb_c = (int(hex_c[0:2], 16), int(hex_c[2:4], 16), int(hex_c[4:6], 16))
-                # Draw step polyline in exact pixel space
-                poly: list[tuple[float, float]] = []
-                for j in range(len(arm.steps_px)):
-                    x_j, y_j = arm.steps_px[j]
-                    if j > 0:
-                        poly.append((x_j, arm.steps_px[j - 1][1]))
-                    poly.append((x_j, y_j))
-                draw_s.line(poly, fill=rgb_c, width=2)
+            saved_seed = st.session_state.get("km_seed_xy")
+            cur_sx = float(saved_seed[0]) if saved_seed else default_sx
+            cur_sy = float(saved_seed[1]) if saved_seed else default_sy
 
-        try:
-            x_b = (panel.x1, panel.x2) if panel is not None else (0.0, float(img_w))
-            y_b = (panel.y1, panel.y2) if panel is not None else (0.0, float(img_h))
-            fig_p = _make_clickable_plotly_image(
-                seed_base,
-                dragmode="pan",
-                grid_nx=42,
-                grid_ny=23,  # 966 points (< 1,000 -> crisp SVG click response!)
-                x_bounds=x_b,
-                y_bounds=y_b,
-                marker_xy=(cur_sx, cur_sy),
-                max_height=560,
+            with st.container(key="km_seed_canvas_wrap"):
+                try:
+                    x_b = (panel.x1, panel.x2) if panel is not None else (0.0, float(img_w))
+                    y_b = (panel.y1, panel.y2) if panel is not None else (0.0, float(img_h))
+                    fig_p = _make_clickable_plotly_image(
+                        seed_base,
+                        dragmode=False,
+                        grid_nx=40,
+                        grid_ny=24,  # 960 SVG tiles (< 1,000 -> fast click response, zero dead gaps!)
+                        x_bounds=x_b,
+                        y_bounds=y_b,
+                        marker_xy=(cur_sx, cur_sy),
+                        max_height=560,
+                        lock_view=True,  # No box select, no zoom, no pan — pure seed click!
+                    )
+                    ev = st.plotly_chart(
+                        fig_p,
+                        use_container_width=True,
+                        on_select="rerun",
+                        selection_mode="points",
+                        key=f"seed_picker_{st.session_state['km_seed_nonce']}",
+                        config={"displayModeBar": False, "scrollZoom": False, "doubleClick": False},
+                    )
+                    clicked_xy = extract_seed_xy_from_plotly_event(ev)
+                    if clicked_xy is not None:
+                        if saved_seed is None or abs(clicked_xy[0] - cur_sx) > 0.5 or abs(clicked_xy[1] - cur_sy) > 0.5:
+                            st.session_state["km_seed_xy"] = clicked_xy
+                            st.session_state["km_seed_nonce"] += 1
+                            st.rerun(scope="fragment")
+                except Exception:
+                    st.image(render_seed_crosshair_preview(seed_base, cur_sx, cur_sy), use_container_width=True)
+
+            sc1, sc2, sc3 = st.columns([1.2, 1.2, 1.8])
+            in_sx = sc1.number_input(
+                "Seed X (px)",
+                min_value=0.0,
+                max_value=float(img_w),
+                value=round(cur_sx, 1),
+                step=2.0,
+                key=f"seed_x_num_{st.session_state['km_seed_nonce']}",
+                disabled=is_busy,
             )
-            ev = st.plotly_chart(
-                fig_p,
-                use_container_width=True,
-                on_select="rerun",
-                selection_mode=("points", "box"),
-                key=f"seed_picker_{st.session_state['km_seed_nonce']}",
-                config={"displayModeBar": True, "modeBarButtonsToRemove": ["lasso2d", "autoScale2d"]},
+            in_sy = sc2.number_input(
+                "Seed Y (px)",
+                min_value=0.0,
+                max_value=float(img_h),
+                value=round(cur_sy, 1),
+                step=2.0,
+                key=f"seed_y_num_{st.session_state['km_seed_nonce']}",
+                disabled=is_busy,
             )
-            clicked_xy = extract_seed_xy_from_plotly_event(ev)
-            if clicked_xy is not None:
-                if saved_seed is None or abs(clicked_xy[0] - cur_sx) > 0.5 or abs(clicked_xy[1] - cur_sy) > 0.5:
-                    st.session_state["km_seed_xy"] = clicked_xy
-                    st.session_state["km_seed_nonce"] += 1
-                    st.rerun()
-        except Exception:
-            st.image(render_seed_crosshair_preview(seed_base, cur_sx, cur_sy), use_container_width=True)
+            sc3.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+            is_seeding = st.session_state.get("km_pending_action") == "seed_trace"
+            seed_btn_lbl = "Tracing curve..." if is_seeding else "Trace Curve at Seed Point"
+            if sc3.button(seed_btn_lbl, type="primary", use_container_width=True, disabled=is_busy):
+                st.session_state["km_seed_xy"] = (float(in_sx), float(in_sy))
+                st.session_state["km_pending_seed_xy"] = (float(in_sx), float(in_sy))
+                st.session_state["km_pending_action"] = "seed_trace"
+                st.rerun(scope="app")
+            if is_seeding:
+                st.info("Running single Stage 3 Pass-2 trace...")
 
-        sc1, sc2, sc3 = st.columns([1.2, 1.2, 1.8])
-        # Key includes seed_nonce so clicking the chart immediately updates the displayed pixel numbers!
-        in_sx = sc1.number_input(
-            "Seed X (px)",
-            min_value=0.0,
-            max_value=float(img_w),
-            value=round(cur_sx, 1),
-            step=2.0,
-            key=f"seed_x_num_{st.session_state['km_seed_nonce']}",
-            disabled=is_busy,
-        )
-        in_sy = sc2.number_input(
-            "Seed Y (px)",
-            min_value=0.0,
-            max_value=float(img_h),
-            value=round(cur_sy, 1),
-            step=2.0,
-            key=f"seed_y_num_{st.session_state['km_seed_nonce']}",
-            disabled=is_busy,
-        )
-        sc3.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-        is_seeding = st.session_state.get("km_pending_action") == "seed_trace"
-        seed_btn_lbl = "Tracing curve..." if is_seeding else "Trace Curve at Seed Point"
-        if sc3.button(seed_btn_lbl, type="primary", use_container_width=True, disabled=is_busy):
-            st.session_state["km_seed_xy"] = (float(in_sx), float(in_sy))
-            st.session_state["km_pending_seed_xy"] = (float(in_sx), float(in_sy))
-            st.session_state["km_pending_action"] = "seed_trace"
-            st.rerun()
-        if is_seeding:
-            st.info("Running single Stage 3 Pass-2 trace...")
+        _seed_picker_fragment()
 
     # ------------------------------------------------------------------
     # TAB 5: Results, Statistical Summaries & Offline Downloads
@@ -1393,18 +1606,40 @@ def run_streamlit_app() -> None:
                 "Enter starting N per arm in the **Arms & Labels** tab or add a risk table in **Risk Table & Mode** to unlock IPD."
             )
 
-        if state.pairwise_comparisons:
-            pw_h1, pw_h2 = st.columns([3.8, 1.5])
+        if state.ipd_constrained is not None and len(state.arm_summaries) >= 2:
+            pw_h1, pw_h2 = st.columns([3.2, 2.0])
             pw_h1.markdown("**Pairwise Hazard Ratios & Log-Rank Tests (Reconstructed IPD)**")
-            invert_hr = pw_h2.checkbox(
-                "Invert HR (flip ratio & 95% CI)",
-                value=False,
-                help="Flip HR → 1/HR and 95% CI → [1/upper, 1/lower], swapping which arm is in the numerator vs reference denominator.",
+            arm_ref_opts = [(s.arm_id, f"{s.arm_label} (Arm {s.arm_id + 1})") for s in state.arm_summaries]
+            arm_ref_ids = [o[0] for o in arm_ref_opts]
+            arm_ref_lbls = [o[1] for o in arm_ref_opts]
+            cur_ref_id = (
+                state.pairwise_comparisons[0].ref_arm_id
+                if state.pairwise_comparisons
+                else arm_ref_ids[0]
             )
+            default_ref_idx = arm_ref_ids.index(cur_ref_id) if cur_ref_id in arm_ref_ids else 0
+            chosen_ref_lbl = pw_h2.selectbox(
+                "Reference Arm (denominator)",
+                options=arm_ref_lbls,
+                index=default_ref_idx,
+                key=f"pairwise_ref_arm_{cur_rev}",
+                help="Select the reference (control) arm. Changing this immediately recomputes Cox HRs, 95% CIs, and Log-rank tests for every comparator arm.",
+            )
+            chosen_ref_id = arm_ref_ids[arm_ref_lbls.index(chosen_ref_lbl)]
+            if chosen_ref_id != cur_ref_id:
+                update_pairwise_reference_arm(
+                    state,
+                    ref_arm_id=chosen_ref_id,
+                    landmark_times=opts.get("landmark_times"),
+                )
+                st.session_state["km_ref_arm_id"] = chosen_ref_id
+                _bump_state_rev()
+                st.rerun()
+
             st.caption(
                 "HR = hazard(first-named arm) / hazard(Reference Arm): **HR < 1.0** means lower hazard (better survival / lower incidence) in the first-named arm."
             )
-            pw_rows = [format_pairwise_row(c, invert=invert_hr) for c in state.pairwise_comparisons]
+            pw_rows = [format_pairwise_row(c, invert=False) for c in state.pairwise_comparisons]
             st.dataframe(pd.DataFrame(pw_rows), use_container_width=True, hide_index=True)
 
         if state.arm_results_guyot:
@@ -1442,7 +1677,10 @@ def run_streamlit_app() -> None:
 
         st.divider()
         st.subheader("Offline Downloads")
-        zip_bytes, files_map = build_export_zip_bytes(state)
+        if st.session_state.get("km_cached_zip_rev") != cur_rev or "km_cached_zip_bundle" not in st.session_state:
+            st.session_state["km_cached_zip_bundle"] = build_export_zip_bytes(state)
+            st.session_state["km_cached_zip_rev"] = cur_rev
+        zip_bytes, files_map = st.session_state["km_cached_zip_bundle"]
         stem = state.source_path.stem if state.source_path else "kmdigitize_output"
 
         dl_cols = st.columns(4)
