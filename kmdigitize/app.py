@@ -10,6 +10,7 @@ or:
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import io
 import json
@@ -107,14 +108,67 @@ def render_crop_preview(
 
 def render_seed_crosshair_preview(img: Image.Image, seed_x: float, seed_y: float) -> Image.Image:
     """Draw a high-visibility crosshair at ``(seed_x, seed_y)`` on ``img`` for manual curve seeding."""
+    return render_multi_pin_preview(img, [(seed_x, seed_y)])
+
+
+def render_multi_pin_preview(
+    img: Image.Image,
+    pins: list[tuple[float, float]],
+) -> Image.Image:
+    """Draw numbered red/white target pins (and step preview when >= 2 pins) onto a copy of ``img``."""
     prev = img.convert("RGB").copy()
+    if not pins:
+        return prev
     draw = ImageDraw.Draw(prev)
-    x, y = int(round(seed_x)), int(round(seed_y))
-    r = max(10, int(round(min(prev.width, prev.height) / 45)))
-    draw.line([(x - r, y), (x + r, y)], fill=(230, 57, 70), width=3)
-    draw.line([(x, y - r), (x, y + r)], fill=(230, 57, 70), width=3)
-    draw.ellipse([(x - r // 2, y - r // 2), (x + r // 2, y + r // 2)], outline=(230, 57, 70), width=2)
+    r = max(9, int(round(min(prev.width, prev.height) / 50)))
+    if len(pins) >= 2:
+        s_pins = sorted(pins, key=lambda p: p[0])
+        poly: list[tuple[float, float]] = []
+        for idx, (px, py) in enumerate(s_pins):
+            if idx > 0:
+                poly.append((px, s_pins[idx - 1][1]))
+            poly.append((px, py))
+        draw.line(poly, fill=(230, 57, 70), width=2)
+    for px, py in pins:
+        x, y = int(round(px)), int(round(py))
+        draw.line([(x - r, y), (x + r, y)], fill=(255, 255, 255), width=5)
+        draw.line([(x, y - r), (x, y + r)], fill=(255, 255, 255), width=5)
+        draw.line([(x - r, y), (x + r, y)], fill=(230, 57, 70), width=3)
+        draw.line([(x, y - r), (x, y + r)], fill=(230, 57, 70), width=3)
+        draw.ellipse([(x - r // 2, y - r // 2), (x + r // 2, y + r // 2)], outline=(230, 57, 70), width=2)
     return prev
+
+
+def render_curve_edit_base(
+    state: DigitizationState,
+    focus_arm_id: Optional[int] = None,
+) -> Image.Image:
+    """Render the base figure for the Fix/Add Curves editor, bold-highlighting ``focus_arm_id`` when fixing."""
+    sb_im = state.image.convert("RGB").copy()
+    draw_s = ImageDraw.Draw(sb_im)
+    # Draw non-focused arms first (dimmed when fixing a specific arm, normal when adding a new arm)
+    for pass_i in (0, 1):
+        for idx, arm in enumerate(state.extracted_arms):
+            is_focus = focus_arm_id is not None and arm.arm_id == focus_arm_id
+            if (pass_i == 0 and is_focus) or (pass_i == 1 and not is_focus):
+                continue
+            if len(arm.steps_px) < 2:
+                continue
+            if focus_arm_id is not None and not is_focus:
+                rgb_c = (155, 165, 178)
+                lw = 1
+            else:
+                hex_c = OVERLAY_PALETTE[idx % len(OVERLAY_PALETTE)].lstrip("#")
+                rgb_c = (int(hex_c[0:2], 16), int(hex_c[2:4], 16), int(hex_c[4:6], 16))
+                lw = 3 if is_focus else 2
+            poly: list[tuple[float, float]] = []
+            for j in range(len(arm.steps_px)):
+                x_j, y_j = arm.steps_px[j]
+                if j > 0:
+                    poly.append((x_j, arm.steps_px[j - 1][1]))
+                poly.append((x_j, y_j))
+            draw_s.line(poly, fill=rgb_c, width=lw)
+    return sb_im
 
 
 def render_calibration_overlay(state: DigitizationState) -> Image.Image:
@@ -714,12 +768,12 @@ def pil_to_png_data_uri(img: Image.Image) -> str:
 
 
 def _get_exact_seed_picker_component() -> Any:
-    """Register (once per active Streamlit runtime) an offline exact-pixel click component with red crosshair cursor."""
+    """Register (once per active Streamlit runtime) an offline exact-pixel multi-pin component with red crosshair cursor."""
     global _SEED_PICKER_COMPONENT
     import streamlit as st
 
     mgr = st.components.v2.get_bidi_component_manager()
-    if _SEED_PICKER_COMPONENT is not None and mgr.get("kmdigitize_exact_seed_picker") is not None:
+    if _SEED_PICKER_COMPONENT is not None and mgr.get("kmdigitize_curve_pin_picker") is not None:
         return _SEED_PICKER_COMPONENT
 
     red_cross_svg = (
@@ -734,15 +788,9 @@ def _get_exact_seed_picker_component() -> Any:
     )
     html_tpl = """
     <div class="km-seed-stage">
-      <img class="km-seed-img" alt="Click directly on a missed curve to place seed" draggable="false" />
-      <svg class="km-seed-svg" preserveAspectRatio="none">
-        <line class="km-xh-w-h" stroke="#FFFFFF" stroke-width="5" />
-        <line class="km-xh-w-v" stroke="#FFFFFF" stroke-width="5" />
-        <line class="km-xh-r-h" stroke="#E63946" stroke-width="2.5" />
-        <line class="km-xh-r-v" stroke="#E63946" stroke-width="2.5" />
-        <circle class="km-xh-ring" r="10" fill="none" stroke="#E63946" stroke-width="2" />
-      </svg>
-      <div class="km-seed-hud">Hover & click anywhere on the missed curve</div>
+      <img class="km-seed-img" alt="Click directly on the curve to place guide pins" draggable="false" />
+      <svg class="km-seed-svg" preserveAspectRatio="none"></svg>
+      <div class="km-seed-hud">Left-click to drop a pin · Right-click to remove last pin</div>
     </div>
     """
     css_tpl = f"""
@@ -774,7 +822,7 @@ def _get_exact_seed_picker_component() -> Any:
       position: absolute;
       top: 8px;
       left: 8px;
-      background: rgba(27, 38, 59, 0.84);
+      background: rgba(27, 38, 59, 0.86);
       color: #FFFFFF;
       font-family: system-ui, -apple-system, sans-serif;
       font-size: 12px;
@@ -802,38 +850,71 @@ def _get_exact_seed_picker_component() -> Any:
       }
       svg.setAttribute('viewBox', `0 0 ${imgW} ${imgH}`);
 
-      const arm = Math.max(12, Math.round(Math.min(imgW, imgH) / 38));
-      const setCrosshair = (x, y) => {
-        const wh = svg.querySelector('.km-xh-w-h');
-        const wv = svg.querySelector('.km-xh-w-v');
-        const rh = svg.querySelector('.km-xh-r-h');
-        const rv = svg.querySelector('.km-xh-r-v');
-        const ring = svg.querySelector('.km-xh-ring');
-        [wh, rh].forEach((el) => {
-          el.setAttribute('x1', x - arm);
-          el.setAttribute('x2', x + arm);
-          el.setAttribute('y1', y);
-          el.setAttribute('y2', y);
-        });
-        [wv, rv].forEach((el) => {
-          el.setAttribute('x1', x);
-          el.setAttribute('x2', x);
-          el.setAttribute('y1', y - arm);
-          el.setAttribute('y2', y + arm);
-        });
-        ring.setAttribute('cx', x);
-        ring.setAttribute('cy', y);
-        ring.setAttribute('r', Math.max(6, Math.round(arm * 0.55)));
+      const SVG_NS = 'http://www.w3.org/2000/svg';
+      const mk = (tag, attrs) => {
+        const el = document.createElementNS(SVG_NS, tag);
+        for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+        return el;
       };
 
-      const initX = Number(data.seed_x);
-      const initY = Number(data.seed_y);
-      if (Number.isFinite(initX) && Number.isFinite(initY)) {
-        setCrosshair(initX, initY);
+      const arm = Math.max(10, Math.round(Math.min(imgW, imgH) / 42));
+      const badgeR = Math.max(7, Math.round(arm * 0.62));
+      const fontPx = Math.max(9, Math.round(badgeR * 1.25));
+      let curPins = Array.isArray(data.pins) ? data.pins.map((p) => ({ x: Number(p.x), y: Number(p.y) })) : [];
+
+      const renderPins = (pins) => {
+        while (svg.firstChild) svg.removeChild(svg.firstChild);
+        if (!pins || pins.length === 0) return;
+
+        // Draw crisp dashed step preview connecting pins left-to-right when >= 2 pins
+        if (pins.length >= 2) {
+          const sorted = [...pins].sort((a, b) => a.x - b.x);
+          const pts = [];
+          for (let i = 0; i < sorted.length; i++) {
+            if (i > 0) pts.push(`${sorted[i].x},${sorted[i - 1].y}`);
+            pts.push(`${sorted[i].x},${sorted[i].y}`);
+          }
+          const dStr = pts.join(' ');
+          svg.appendChild(mk('polyline', {
+            points: dStr, fill: 'none', stroke: '#FFFFFF',
+            'stroke-width': Math.max(3, Math.round(arm * 0.28)), 'stroke-opacity': 0.85,
+          }));
+          svg.appendChild(mk('polyline', {
+            points: dStr, fill: 'none', stroke: '#E63946',
+            'stroke-width': Math.max(1.8, Math.round(arm * 0.16)), 'stroke-dasharray': `${Math.round(arm * 0.6)},${Math.round(arm * 0.4)}`,
+          }));
+        }
+
+        pins.forEach((pt, idx) => {
+          const x = pt.x, y = pt.y;
+          svg.appendChild(mk('line', { x1: x - arm, x2: x + arm, y1: y, y2: y, stroke: '#FFFFFF', 'stroke-width': 4.5 }));
+          svg.appendChild(mk('line', { x1: x, x2: x, y1: y - arm, y2: y + arm, stroke: '#FFFFFF', 'stroke-width': 4.5 }));
+          svg.appendChild(mk('line', { x1: x - arm, x2: x + arm, y1: y, y2: y, stroke: '#E63946', 'stroke-width': 2.2 }));
+          svg.appendChild(mk('line', { x1: x, x2: x, y1: y - arm, y2: y + arm, stroke: '#E63946', 'stroke-width': 2.2 }));
+          svg.appendChild(mk('circle', { cx: x, cy: y, r: Math.max(4, Math.round(arm * 0.35)), fill: 'none', stroke: '#E63946', 'stroke-width': 1.8 }));
+
+          // Numbered badge slightly top-right of pin
+          const bx = Math.min(imgW - badgeR - 2, x + arm * 0.85);
+          const by = Math.max(badgeR + 2, y - arm * 0.85);
+          svg.appendChild(mk('circle', { cx: bx, cy: by, r: badgeR, fill: '#E63946', stroke: '#FFFFFF', 'stroke-width': 1.5 }));
+          const txt = mk('text', {
+            x: bx, y: by, fill: '#FFFFFF', 'font-size': fontPx, 'font-weight': '700',
+            'font-family': 'system-ui, -apple-system, sans-serif',
+            'text-anchor': 'middle', 'dominant-baseline': 'central',
+          });
+          txt.textContent = String(idx + 1);
+          svg.appendChild(txt);
+        });
+      };
+
+      renderPins(curPins);
+      if (hud) {
+        hud.textContent = curPins.length > 0
+          ? `${curPins.length} pin(s) placed — left-click to add another · right-click to undo last`
+          : 'Left-click on the missed/drifted curve to drop pin #1';
       }
 
       const eventToImgXY = (e) => {
-        // Measure the exact rendered <img> box (excluding any container border) for 1:1 sub-pixel accuracy
         const rect = img.getBoundingClientRect();
         const fx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(rect.width, 1)));
         const fy = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(rect.height, 1)));
@@ -845,26 +926,38 @@ def _get_exact_seed_picker_component() -> Any:
 
       const onMove = (e) => {
         const pt = eventToImgXY(e);
-        if (hud) hud.textContent = `x = ${pt.x.toFixed(1)} px, y = ${pt.y.toFixed(1)} px — click to place seed`;
+        if (hud) hud.textContent = `x = ${pt.x.toFixed(1)} px, y = ${pt.y.toFixed(1)} px — click to drop pin #${curPins.length + 1}`;
       };
       const onClick = (e) => {
         e.preventDefault();
         const pt = eventToImgXY(e);
-        setCrosshair(pt.x, pt.y);
-        if (hud) hud.textContent = `Seed set at x = ${pt.x.toFixed(1)} px, y = ${pt.y.toFixed(1)} px`;
-        setTriggerValue('clicked_xy', pt);
+        curPins = [...curPins, pt];
+        renderPins(curPins);
+        if (hud) hud.textContent = `Dropped pin #${curPins.length} at (${pt.x.toFixed(1)}, ${pt.y.toFixed(1)}) px`;
+        setTriggerValue('clicked_xy', { x: pt.x, y: pt.y, ts: Date.now() });
+      };
+      const onContext = (e) => {
+        e.preventDefault();
+        if (curPins.length > 0) {
+          curPins = curPins.slice(0, -1);
+          renderPins(curPins);
+          if (hud) hud.textContent = `Removed last pin (${curPins.length} remaining)`;
+          setTriggerValue('remove_last', Date.now());
+        }
       };
 
       stage.addEventListener('mousemove', onMove);
       stage.addEventListener('click', onClick);
+      stage.addEventListener('contextmenu', onContext);
       return () => {
         stage.removeEventListener('mousemove', onMove);
         stage.removeEventListener('click', onClick);
+        stage.removeEventListener('contextmenu', onContext);
       };
     }
     """
     _SEED_PICKER_COMPONENT = st.components.v2.component(
-        "kmdigitize_exact_seed_picker",
+        "kmdigitize_curve_pin_picker",
         html=html_tpl,
         css=css_tpl,
         js=js_tpl,
@@ -930,6 +1023,10 @@ def run_streamlit_app() -> None:
     st.session_state.setdefault("km_seed_xy", None)
     st.session_state.setdefault("km_seed_nonce", 0)
     st.session_state.setdefault("km_seed_feedback", None)
+    st.session_state.setdefault("km_edit_pins", [])
+    st.session_state.setdefault("km_edit_target_arm_id", None)
+    st.session_state.setdefault("km_curve_undo_stack", [])
+    st.session_state.setdefault("km_pending_curve_edit", None)
     st.session_state.setdefault("km_ref_arm_id", None)
     st.session_state.setdefault("km_state_rev", 0)
     st.session_state.setdefault("km_scan_candidates", None)
@@ -956,6 +1053,7 @@ def run_streamlit_app() -> None:
             "km_cached_qc_layers",
             "km_cached_zip_rev",
             "km_cached_zip_bundle",
+            "km_cached_seed_base_key",
             "km_cached_seed_base_rev",
             "km_cached_seed_base_img",
             "km_cached_seed_base_uri",
@@ -965,6 +1063,10 @@ def run_streamlit_app() -> None:
         st.session_state["km_crop_nonce"] += 1
         st.session_state["km_seed_xy"] = None
         st.session_state["km_seed_nonce"] += 1
+        st.session_state["km_edit_pins"] = []
+        st.session_state["km_edit_target_arm_id"] = None
+        st.session_state["km_curve_undo_stack"] = []
+        st.session_state["km_pending_curve_edit"] = None
         st.session_state["km_pdf_page"] = 0
         st.session_state["km_pending_action"] = None
         st.session_state["km_ref_arm_id"] = None
@@ -1061,6 +1163,10 @@ def run_streamlit_app() -> None:
             st.session_state["km_crop_nonce"] += 1
             st.session_state["km_seed_xy"] = None
             st.session_state["km_seed_nonce"] += 1
+            st.session_state["km_edit_pins"] = []
+            st.session_state["km_edit_target_arm_id"] = None
+            st.session_state["km_curve_undo_stack"] = []
+            st.session_state["km_pending_curve_edit"] = None
             st.session_state["km_pdf_page"] = 0
             st.session_state["km_ref_arm_id"] = None
             st.session_state["km_source_sig"] = source_sig
@@ -1596,6 +1702,12 @@ def run_streamlit_app() -> None:
         }
         st.session_state["km_seed_xy"] = None
         st.session_state["km_seed_feedback"] = None
+        st.session_state["km_edit_pins"] = []
+        st.session_state["km_edit_target_arm_id"] = (
+            state.extracted_arms[0].arm_id if state.extracted_arms else -1
+        )
+        st.session_state["km_curve_undo_stack"] = []
+        st.session_state["km_pending_curve_edit"] = None
         st.session_state["km_ref_arm_id"] = (
             state.pairwise_comparisons[0].ref_arm_id if state.pairwise_comparisons else None
         )
@@ -1732,46 +1844,107 @@ def run_streamlit_app() -> None:
 
     _qc_overlay_fragment()
 
-    # Execute pending single-click seed trace right here so the button shows greyed-out + progress!
-    if st.session_state.get("km_pending_action") == "seed_trace":
-        pending_xy = st.session_state.get("km_pending_seed_xy")
-        if pending_xy is not None:
+    # Execute pending curve fix / pin-snap / direct segment patch / new-arm trace (buttons already greyed out!)
+    if st.session_state.get("km_pending_action") in ("seed_trace", "curve_edit"):
+        req = st.session_state.get("km_pending_curve_edit")
+        if req is None and st.session_state.get("km_pending_seed_xy") is not None:
+            pxy = st.session_state["km_pending_seed_xy"]
+            req = {"pins": [(float(pxy[0]), float(pxy[1]))], "fix_arm_id": None, "mode": "viterbi_snap"}
+        if req and req.get("pins"):
+            pins_req: list[tuple[float, float]] = [(float(p[0]), float(p[1])) for p in req["pins"]]
+            fix_aid: Optional[int] = req.get("fix_arm_id")
+            pin_mode_req: str = str(req.get("mode", "viterbi_snap"))
+
+            # Push Undo snapshot before modifying curves so user can revert in 1 click!
+            undo_stack: list[dict[str, Any]] = list(st.session_state.get("km_curve_undo_stack") or [])
+            undo_stack.append(
+                {
+                    "arms": copy.deepcopy(state.extracted_arms),
+                    "matches": copy.deepcopy(state.arm_matches),
+                    "n_init_overrides": dict(state.n_init_overrides),
+                    "ref_arm_id": st.session_state.get("km_ref_arm_id"),
+                }
+            )
+            st.session_state["km_curve_undo_stack"] = undo_stack[-10:]
+
             prev_n_arms = len(state.extracted_arms)
-            with st.status(
-                f"Tracing missed curve through seed ({pending_xy[0]:.0f} px, {pending_xy[1]:.0f} px)...",
-                expanded=True,
-            ) as sbox:
+            target_lbl = next((a.label for a in state.extracted_arms if a.arm_id == fix_aid), "New Arm") if fix_aid is not None else "New Arm"
+            status_title = (
+                f"Patching segment on {target_lbl} ({len(pins_req)} pins)..."
+                if pin_mode_req == "manual_patch"
+                else (
+                    f"Snapping & re-tracing {target_lbl} through {len(pins_req)} pin(s)..."
+                    if fix_aid is not None
+                    else f"Tracing new curve through {len(pins_req)} pin(s)..."
+                )
+            )
+            with st.status(status_title, expanded=True) as sbox:
                 t_ed = time.perf_counter()
                 pipe.recompute_from_edits(
                     state,
-                    add_seed_click_px=(float(pending_xy[0]), float(pending_xy[1])),
+                    fix_arm_id=fix_aid,
+                    guide_pins_px=pins_req,
+                    pin_mode=pin_mode_req,  # type: ignore[arg-type]
                     ref_arm_id=st.session_state.get("km_ref_arm_id"),
                     compare_guyot=bool(opts.get("compare_guyot", False)),
                     run_ensemble=bool(opts.get("run_ensemble", False)),
                     ensemble_samples=int(opts.get("ensemble_samples", 25)),
                     landmark_times=opts.get("landmark_times"),
                 )
-                dt_seed = time.perf_counter() - t_ed
-                st.session_state["km_elapsed"] = dt_seed
-                if len(state.extracted_arms) > prev_n_arms:
+                dt_ed = time.perf_counter() - t_ed
+                st.session_state["km_elapsed"] = dt_ed
+
+                if fix_aid is not None:
+                    upd = next((a for a in state.extracted_arms if a.arm_id == fix_aid), None)
+                    if upd is not None and len(upd.steps_px) >= 2:
+                        action_word = "Patched segment on" if pin_mode_req == "manual_patch" else "Updated"
+                        st.session_state["km_seed_feedback"] = (
+                            "success",
+                            f"{action_word} **{upd.label}** in place ({len(upd.steps_px)} step vertices, "
+                            f"t = {float(np.min(upd.times)):.1f}–{float(np.max(upd.times)):.1f}) in {dt_ed:.2f}s. "
+                            "Label & risk-table mapping preserved — click **Undo Last Curve Edit** anytime to revert.",
+                        )
+                        st.session_state["km_edit_pins"] = []
+                    else:
+                        # Revert automatically if Stage 3 failed to trace anything valid
+                        snap = st.session_state["km_curve_undo_stack"].pop()
+                        state.extracted_arms = snap["arms"]
+                        state.arm_matches = snap["matches"]
+                        state.n_init_overrides = snap["n_init_overrides"]
+                        pipe.run_stage4(
+                            state,
+                            compare_guyot=bool(opts.get("compare_guyot", False)),
+                            run_ensemble=bool(opts.get("run_ensemble", False)),
+                            ensemble_samples=int(opts.get("ensemble_samples", 25)),
+                            landmark_times=opts.get("landmark_times"),
+                            ref_arm_id=snap["ref_arm_id"],
+                        )
+                        st.session_state["km_seed_feedback"] = (
+                            "warning",
+                            f"Could not trace a valid curve for **{target_lbl}** at those pins — original curve kept. "
+                            "Try clicking directly on the curve or use **Patch Segment Directly**.",
+                        )
+                elif len(state.extracted_arms) > prev_n_arms:
                     new_arm = state.extracted_arms[-1]
                     if len(new_arm.steps_px) >= 2:
                         st.session_state["km_seed_feedback"] = (
                             "success",
                             f"Added **{new_arm.label}** ({len(new_arm.steps_px)} step vertices, "
-                            f"t = {float(np.min(new_arm.times)):.1f}–{float(np.max(new_arm.times)):.1f}) in {dt_seed:.1f}s.",
+                            f"t = {float(np.min(new_arm.times)):.1f}–{float(np.max(new_arm.times)):.1f}) in {dt_ed:.1f}s.",
                         )
+                        st.session_state["km_edit_pins"] = []
                     else:
                         state.extracted_arms.pop()
+                        st.session_state["km_curve_undo_stack"].pop()
                         st.session_state["km_seed_feedback"] = (
                             "warning",
-                            f"No curve pixels were traced at ({pending_xy[0]:.0f}, {pending_xy[1]:.0f}) px — "
-                            "try clicking directly on a clean, unoccluded segment of the missed curve.",
+                            "No curve pixels were traced through those pins — try clicking directly on a clean segment of the missed curve.",
                         )
-                sbox.update(label=f"Seed trace finished ({dt_seed:.1f}s)", state="complete")
+                sbox.update(label=f"Curve update finished ({dt_ed:.2f}s)", state="complete")
         _bump_state_rev()
         st.session_state["km_pending_action"] = None
         st.session_state["km_pending_seed_xy"] = None
+        st.session_state["km_pending_curve_edit"] = None
         st.rerun()
 
     # Five staged interactive tabs
@@ -1780,7 +1953,7 @@ def run_streamlit_app() -> None:
             "Arms & Labels",
             "Risk Table & Mode",
             "Axis Calibration",
-            "Add Missed Curve",
+            "Fix / Add Curves",
             "Results & Export",
         ]
     )
@@ -2004,14 +2177,16 @@ def run_streamlit_app() -> None:
                 st.rerun()
 
     # ------------------------------------------------------------------
-    # TAB 4: Instant Exact-Pixel Single-Click Missed-Curve Seeding (@st.fragment + st.components.v2)
+    # TAB 4: Fix / Add Curves via Multi-Pin Snapping, Direct Segment Patching, & Undo (@st.fragment)
     # ------------------------------------------------------------------
     with tab_seed:
-        st.subheader("Add a Missed Curve via Single-Click Seed")
-        st.caption(
-            "1. **Click literally anywhere on a clean segment of the missed curve** (exact 1-pixel precision — no grid snapping; "
-            "already-traced curves are drawn in colour so you can see what's missing).\n"
-            "2. Click **Trace Curve at Seed Point** — runs a single Stage 3 Pass-2 trace (~3–5 s) without re-running Stage 1 or OCR."
+        st.subheader("Fix a Drifted / Partial Curve or Add a Missed Curve")
+        st.markdown(
+            "1. Pick which arm to **fix in place** (keeps its label & risk-table row!) or select **+ Add New Curve**.\n"
+            "2. **Left-click directly on the true curve** wherever it drifted, crossed wrongly, or stopped early "
+            "(drop **1+ numbered pins**; right-click anywhere to undo the last pin).\n"
+            "3. Choose **Snap / Re-trace through Pins** *(auto-snaps to plotted steps via Stage 3 + monotonic Viterbi)* "
+            "or **Patch Segment Directly** *(instantly splices your exact step clicks only between your leftmost and rightmost pin, leaving the rest untouched)*."
         )
 
         fb = st.session_state.get("km_seed_feedback")
@@ -2021,108 +2196,221 @@ def run_streamlit_app() -> None:
             else:
                 st.warning(fb[1])
 
-        # Cache the drawn traced-curves base image + PNG data URI once per state revision (zero re-encoding per click!)
-        if st.session_state.get("km_cached_seed_base_rev") != cur_rev or "km_cached_seed_base_img" not in st.session_state:
-            sb_im = state.image.convert("RGB").copy()
-            draw_s = ImageDraw.Draw(sb_im)
-            for idx, arm in enumerate(state.extracted_arms):
-                if len(arm.steps_px) >= 2:
-                    hex_c = OVERLAY_PALETTE[idx % len(OVERLAY_PALETTE)].lstrip("#")
-                    rgb_c = (int(hex_c[0:2], 16), int(hex_c[2:4], 16), int(hex_c[4:6], 16))
-                    poly: list[tuple[float, float]] = []
-                    for j in range(len(arm.steps_px)):
-                        x_j, y_j = arm.steps_px[j]
-                        if j > 0:
-                            poly.append((x_j, arm.steps_px[j - 1][1]))
-                        poly.append((x_j, y_j))
-                    draw_s.line(poly, fill=rgb_c, width=2)
-            st.session_state["km_cached_seed_base_img"] = sb_im
-            st.session_state["km_cached_seed_base_uri"] = pil_to_png_data_uri(sb_im)
-            st.session_state["km_cached_seed_base_rev"] = cur_rev
-        seed_base = st.session_state["km_cached_seed_base_img"]
-        seed_uri = st.session_state["km_cached_seed_base_uri"]
-
         @st.fragment
-        def _seed_picker_fragment() -> None:
+        def _curve_editor_fragment() -> None:
             img_w, img_h = state.image.size
-            panel = state.layout.plot_panel if state.layout is not None else None
-            default_sx = float(panel.x1 + 0.55 * panel.width) if panel else img_w * 0.5
-            default_sy = float(panel.y1 + 0.50 * panel.height) if panel else img_h * 0.5
+            arm_opts: list[int] = [a.arm_id for a in state.extracted_arms] + [-1]
+            arm_lbl_map: dict[int, str] = {
+                a.arm_id: f"Fix in place: Arm {i + 1} — {a.label}"
+                for i, a in enumerate(state.extracted_arms)
+            }
+            arm_lbl_map[-1] = "+ Add New Curve"
 
-            def _on_seed_click() -> None:
-                # Runs BEFORE the fragment body so data.seed_x/y ALWAYS gets the brand-new click (zero 1-click lag!)
-                val = st.session_state.get("km_exact_seed_picker")
-                clicked = (
-                    val.get("clicked_xy")
-                    if isinstance(val, dict)
-                    else getattr(val, "clicked_xy", None)
+            saved_target = st.session_state.get("km_edit_target_arm_id")
+            if saved_target not in arm_opts:
+                saved_target = arm_opts[0]
+                st.session_state["km_edit_target_arm_id"] = saved_target
+
+            # Click-only target selector + Undo Last Curve Edit button
+            st.markdown(
+                "<style>"
+                "div[data-testid='stSelectbox'] div[aria-label='Curve to fix or add'] input"
+                "{caret-color:transparent !important;pointer-events:none !important;width:0px !important;opacity:0 !important;}"
+                "</style>",
+                unsafe_allow_html=True,
+            )
+            undo_stack = st.session_state.get("km_curve_undo_stack") or []
+            top_l, top_r = st.columns([3.8, 1.8])
+            chosen_target = top_l.selectbox(
+                "Curve to fix or add",
+                options=arm_opts,
+                index=arm_opts.index(saved_target),
+                format_func=lambda aid: arm_lbl_map[aid],
+                accept_new_options=False,
+                disabled=is_busy,
+                key=f"km_curve_target_sel_{cur_rev}_{len(arm_opts)}",
+            )
+            if int(chosen_target) != int(saved_target):
+                st.session_state["km_edit_target_arm_id"] = int(chosen_target)
+                st.session_state["km_edit_pins"] = []
+                saved_target = int(chosen_target)
+
+            top_r.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+            if top_r.button(
+                f"Undo Last Curve Edit ({len(undo_stack)})" if undo_stack else "Undo Last Curve Edit",
+                use_container_width=True,
+                disabled=(not undo_stack) or is_busy,
+                help="Revert the most recent curve snap, patch, or addition and immediately recompute IPD.",
+            ):
+                snap = undo_stack.pop()
+                st.session_state["km_curve_undo_stack"] = undo_stack
+                state.extracted_arms = snap["arms"]
+                state.arm_matches = snap["matches"]
+                state.n_init_overrides = snap["n_init_overrides"]
+                st.session_state["km_ref_arm_id"] = snap["ref_arm_id"]
+                t_u = time.perf_counter()
+                pipe.run_stage4(
+                    state,
+                    compare_guyot=bool(opts.get("compare_guyot", False)),
+                    run_ensemble=bool(opts.get("run_ensemble", False)),
+                    ensemble_samples=int(opts.get("ensemble_samples", 25)),
+                    landmark_times=opts.get("landmark_times"),
+                    ref_arm_id=snap["ref_arm_id"],
                 )
-                if isinstance(clicked, dict) and "x" in clicked and "y" in clicked:
-                    st.session_state["km_seed_xy"] = (float(clicked["x"]), float(clicked["y"]))
-                    st.session_state["km_seed_nonce"] = int(st.session_state.get("km_seed_nonce", 0)) + 1
+                st.session_state["km_elapsed"] = time.perf_counter() - t_u
+                st.session_state["km_edit_pins"] = []
+                st.session_state["km_seed_feedback"] = ("success", "Reverted the last curve edit.")
+                _bump_state_rev()
+                st.rerun(scope="app")
 
-            saved_seed = st.session_state.get("km_seed_xy")
-            cur_sx = float(saved_seed[0]) if saved_seed else default_sx
-            cur_sy = float(saved_seed[1]) if saved_seed else default_sy
+            focus_arm_id: Optional[int] = None if int(saved_target) == -1 else int(saved_target)
+
+            # Cache the focus-highlighted base image + PNG URI per (state_rev, focus_arm_id)
+            cache_key = (cur_rev, focus_arm_id)
+            if st.session_state.get("km_cached_seed_base_key") != cache_key or "km_cached_seed_base_img" not in st.session_state:
+                sb_im = render_curve_edit_base(state, focus_arm_id=focus_arm_id)
+                st.session_state["km_cached_seed_base_img"] = sb_im
+                st.session_state["km_cached_seed_base_uri"] = pil_to_png_data_uri(sb_im)
+                st.session_state["km_cached_seed_base_key"] = cache_key
+            seed_base = st.session_state["km_cached_seed_base_img"]
+            seed_uri = st.session_state["km_cached_seed_base_uri"]
+
+            def _on_pin_add() -> None:
+                val = st.session_state.get("km_curve_pin_picker")
+                clicked = val.get("clicked_xy") if isinstance(val, dict) else getattr(val, "clicked_xy", None)
+                if isinstance(clicked, dict) and "x" in clicked and "y" in clicked:
+                    ts = clicked.get("ts")
+                    if ts is not None and ts == st.session_state.get("km_last_pin_ts"):
+                        return
+                    st.session_state["km_last_pin_ts"] = ts
+                    pins_cur = list(st.session_state.get("km_edit_pins") or [])
+                    pins_cur.append((float(clicked["x"]), float(clicked["y"])))
+                    st.session_state["km_edit_pins"] = pins_cur
+
+            def _on_pin_remove() -> None:
+                val = st.session_state.get("km_curve_pin_picker")
+                rem_ts = val.get("remove_last") if isinstance(val, dict) else getattr(val, "remove_last", None)
+                if rem_ts is not None and rem_ts != st.session_state.get("km_last_rem_ts"):
+                    st.session_state["km_last_rem_ts"] = rem_ts
+                    pins_cur = list(st.session_state.get("km_edit_pins") or [])
+                    if pins_cur:
+                        pins_cur.pop()
+                        st.session_state["km_edit_pins"] = pins_cur
+
+            cur_pins: list[tuple[float, float]] = list(st.session_state.get("km_edit_pins") or [])
 
             try:
-                seed_comp = _get_exact_seed_picker_component()
-                seed_comp(
+                pin_comp = _get_exact_seed_picker_component()
+                pin_comp(
                     data={
                         "img_uri": seed_uri,
-                        "img_sig": f"rev_{cur_rev}",
+                        "img_sig": f"rev_{cur_rev}_arm_{focus_arm_id}",
                         "img_w": img_w,
                         "img_h": img_h,
-                        "seed_x": cur_sx,
-                        "seed_y": cur_sy,
+                        "pins": [{"x": p[0], "y": p[1]} for p in cur_pins],
                     },
-                    key="km_exact_seed_picker",
-                    on_clicked_xy_change=_on_seed_click,
+                    key="km_curve_pin_picker",
+                    on_clicked_xy_change=_on_pin_add,
+                    on_remove_last_change=_on_pin_remove,
                 )
             except Exception:
-                st.image(render_seed_crosshair_preview(seed_base, cur_sx, cur_sy), use_container_width=True)
+                st.image(render_multi_pin_preview(seed_base, cur_pins), use_container_width=True)
 
-            nonce = int(st.session_state.get("km_seed_nonce", 0))
+            # Compact pin summary + Remove Last / Clear controls
+            p1, p2, p3 = st.columns([3.6, 1.1, 1.0])
+            if cur_pins:
+                coord_str = ", ".join(f"#{i + 1} ({p[0]:.0f}, {p[1]:.0f})" for i, p in enumerate(cur_pins[:6]))
+                if len(cur_pins) > 6:
+                    coord_str += f", … (+{len(cur_pins) - 6} more)"
+                p1.caption(f"**{len(cur_pins)} pin(s) placed:** {coord_str}")
+            else:
+                hint_txt = (
+                    "Selected arm is highlighted in bold above — click directly on the true curve where it drifted or stopped early."
+                    if focus_arm_id is not None
+                    else "Click 1 or more points along the missed curve above to guide tracing."
+                )
+                p1.caption(hint_txt)
 
-            def _sync_manual_seed() -> None:
-                mx = st.session_state.get(f"seed_x_num_{nonce}")
-                my = st.session_state.get(f"seed_y_num_{nonce}")
-                if mx is not None and my is not None:
-                    st.session_state["km_seed_xy"] = (float(mx), float(my))
+            if p2.button("Remove Last Pin", use_container_width=True, disabled=(not cur_pins) or is_busy):
+                st.session_state["km_edit_pins"] = cur_pins[:-1]
+                st.rerun()
+            if p3.button("Clear Pins", use_container_width=True, disabled=(not cur_pins) or is_busy):
+                st.session_state["km_edit_pins"] = []
+                st.rerun()
 
-            sc1, sc2, sc3 = st.columns([1.2, 1.2, 1.8])
-            in_sx = sc1.number_input(
-                "Seed X (px)",
-                min_value=0.0,
-                max_value=float(img_w),
-                value=round(cur_sx, 1),
-                step=1.0,
-                key=f"seed_x_num_{nonce}",
-                on_change=_sync_manual_seed,
-                disabled=is_busy,
-            )
-            in_sy = sc2.number_input(
-                "Seed Y (px)",
-                min_value=0.0,
-                max_value=float(img_h),
-                value=round(cur_sy, 1),
-                step=1.0,
-                key=f"seed_y_num_{nonce}",
-                on_change=_sync_manual_seed,
-                disabled=is_busy,
-            )
-            sc3.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-            is_seeding = st.session_state.get("km_pending_action") == "seed_trace"
-            seed_btn_lbl = "Tracing curve..." if is_seeding else "Trace Curve at Seed Point"
-            if sc3.button(seed_btn_lbl, type="primary", use_container_width=True, disabled=is_busy):
-                st.session_state["km_seed_xy"] = (float(in_sx), float(in_sy))
-                st.session_state["km_pending_seed_xy"] = (float(in_sx), float(in_sy))
-                st.session_state["km_pending_action"] = "seed_trace"
-                st.rerun(scope="app")
-            if is_seeding:
-                st.info("Running single Stage 3 Pass-2 trace...")
+            # Primary & Secondary Action Buttons
+            is_running_edit = st.session_state.get("km_pending_action") in ("seed_trace", "curve_edit")
+            if focus_arm_id is not None:
+                ac1, ac2 = st.columns([1.4, 1.4])
+                snap_lbl = "Snapping curve..." if is_running_edit else "Snap / Re-trace Curve through Pins"
+                if ac1.button(
+                    snap_lbl,
+                    type="primary",
+                    use_container_width=True,
+                    disabled=(not cur_pins) or is_busy,
+                    help=(
+                        "Runs one Stage 3 trace anchored on your deviated pin(s), blends with the already-accurate parts "
+                        "of this arm, and locks the monotonic Viterbi decoder through every pin (~3–5 s)."
+                    ),
+                ):
+                    st.session_state["km_pending_curve_edit"] = {
+                        "pins": list(cur_pins),
+                        "fix_arm_id": focus_arm_id,
+                        "mode": "viterbi_snap",
+                    }
+                    st.session_state["km_pending_action"] = "curve_edit"
+                    st.rerun(scope="app")
 
-        _seed_picker_fragment()
+                patch_lbl = "Patching segment..." if is_running_edit else "Patch Segment Directly (<0.1s)"
+                if ac2.button(
+                    patch_lbl,
+                    type="secondary",
+                    use_container_width=True,
+                    disabled=(len(cur_pins) < 2) or is_busy,
+                    help=(
+                        "Requires at least 2 pins. Instantly splices a clean monotonic step path through your pins "
+                        "ONLY between your leftmost and rightmost click, leaving everything outside untouched — ideal "
+                        "when a short chunk is hidden behind text or faint dashed lines."
+                    ),
+                ):
+                    st.session_state["km_pending_curve_edit"] = {
+                        "pins": list(cur_pins),
+                        "fix_arm_id": focus_arm_id,
+                        "mode": "manual_patch",
+                    }
+                    st.session_state["km_pending_action"] = "curve_edit"
+                    st.rerun(scope="app")
+            else:
+                add_lbl = "Tracing new curve..." if is_running_edit else "Trace New Curve through Pins"
+                if st.button(
+                    add_lbl,
+                    type="primary",
+                    use_container_width=True,
+                    disabled=(not cur_pins) or is_busy,
+                    help="Runs one Stage 3 Pass-2 trace guided through all placed pins (~3–5 s) and adds a new arm.",
+                ):
+                    st.session_state["km_pending_curve_edit"] = {
+                        "pins": list(cur_pins),
+                        "fix_arm_id": None,
+                        "mode": "viterbi_snap",
+                    }
+                    st.session_state["km_pending_action"] = "curve_edit"
+                    st.rerun(scope="app")
+
+            if is_running_edit:
+                st.info("Updating curve and recomputing IPD...")
+
+            # Collapsible manual coordinate entry for keyboard / exact numeric pinning
+            with st.expander("Add a pin by exact (x, y) pixel coordinate (optional)", expanded=False):
+                mc1, mc2, mc3 = st.columns([1.2, 1.2, 1.4])
+                mx = mc1.number_input("Pin X (px)", min_value=0.0, max_value=float(img_w), value=round(img_w * 0.5, 1), step=1.0, disabled=is_busy)
+                my = mc2.number_input("Pin Y (px)", min_value=0.0, max_value=float(img_h), value=round(img_h * 0.5, 1), step=1.0, disabled=is_busy)
+                mc3.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+                if mc3.button("Add Coordinate Pin", use_container_width=True, disabled=is_busy):
+                    st.session_state["km_edit_pins"] = cur_pins + [(float(mx), float(my))]
+                    st.rerun()
+
+        _curve_editor_fragment()
 
     # ------------------------------------------------------------------
     # TAB 5: Results, Statistical Summaries & Offline Downloads

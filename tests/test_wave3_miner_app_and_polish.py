@@ -609,3 +609,147 @@ def test_pdf_and_multipanel_scanner_splitting_filtering_and_apptest() -> None:
         assert not at_live.exception, f"Live panel scan exception: {at_live.exception}"
         live_cands = at_live.session_state["km_scan_candidates"]
         assert live_cands is not None and len(live_cands) == 3
+
+
+def test_fix_curves_pin_viterbi_segment_patch_and_apptest_undo() -> None:
+    """Verify pin-constrained Viterbi snapping, direct monotonic segment patching, in-place arm fix, and AppTest Undo."""
+    from streamlit.testing.v1 import AppTest
+
+    from kmdigitize.app import render_curve_edit_base, render_multi_pin_preview
+    from kmdigitize.ml.decoding.step_decoder import (
+        decode_monotonic_step_curve,
+        eval_step_curve_y_at_x,
+        patch_curve_segment_px,
+    )
+    from kmdigitize.pipeline import _blend_stage3_outputs_near_pins
+
+    # 1. Pin-constrained Viterbi decoder snaps across a crossing AND extends a clipped tail cleanly!
+    H, W = 80, 100
+    ys = np.arange(H, dtype=np.float64)[:, None]
+    col_p = np.full((H, W), 1e-4, dtype=np.float64)
+    # Wrong upper branch dominates globally at y=20; true branch splits downward to y=45 after x=45
+    col_p += 0.65 * np.exp(-0.5 * ((ys - 20.0) / 2.0) ** 2)
+    col_p[:, 45:] += 0.35 * np.exp(-0.5 * ((ys - 48.0) / 2.0) ** 2)
+    col_p /= np.sum(col_p, axis=0, keepdims=True)
+    exist_p = np.zeros(W, dtype=np.float64)
+    exist_p[5:70] = 0.95  # Artificially stops early at x=69
+
+    dec_unpinned = decode_monotonic_step_curve(col_p, exist_p, curve_type="survival")
+    assert dec_unpinned.steps_px[-1][0] <= 70.0
+    assert abs(dec_unpinned.y_per_col[60] - 20.0) < 3.0  # Followed wrong upper branch
+
+    dec_pinned = decode_monotonic_step_curve(
+        col_p,
+        exist_p,
+        curve_type="survival",
+        guide_pins=[(60.0, 48.0), (90.0, 52.0)],
+    )
+    assert dec_pinned.steps_px[-1][0] >= 90.0  # Tail extended cleanly to pin #2!
+    assert abs(dec_pinned.y_per_col[60] - 48.0) <= 2.5  # Snapped to true lower branch!
+    assert abs(dec_pinned.y_per_col[90] - 52.0) <= 2.5
+    # Verify strict survival monotonicity (non-decreasing y)
+    act_y = dec_pinned.y_per_col[dec_pinned.active_cols]
+    assert np.all(np.diff(act_y) >= -1e-6)
+
+    # 2. Direct monotonic segment patching (leaves outside untouched, handles tail extension & cuminc!)
+    orig_steps = [(0.0, 10.0), (50.0, 30.0), (100.0, 60.0), (150.0, 80.0)]
+    patched = patch_curve_segment_px(
+        orig_steps,
+        [(40.0, 20.0), (80.0, 40.0), (110.0, 50.0)],
+        curve_type="survival",
+    )
+    assert patched[0] == (0.0, 10.0)  # Left untouched!
+    assert patched[-1] == (150.0, 80.0)  # Right tail preserved!
+    assert abs((eval_step_curve_y_at_x(patched, 80.0) or 0.0) - 40.0) < 1e-6
+    assert all(patched[i + 1][1] >= patched[i][1] - 1e-6 for i in range(len(patched) - 1))
+
+    # Tail extension test
+    extended = patch_curve_segment_px(orig_steps, [(140.0, 80.0), (195.0, 96.0)], curve_type="survival")
+    assert extended[-1] == (195.0, 96.0)
+
+    # CumInc monotonicity test (non-increasing image y)
+    ci_orig = [(0.0, 100.0), (60.0, 80.0), (120.0, 60.0)]
+    ci_patched = patch_curve_segment_px(ci_orig, [(40.0, 85.0), (90.0, 65.0)], curve_type="cuminc")
+    assert all(ci_patched[i + 1][1] <= ci_patched[i][1] + 1e-6 for i in range(len(ci_patched) - 1))
+
+    # 3. Spatial Stage 3 blending preserves old map far from pins & adopts new map at pins
+    old_raw = {
+        "col_y_prob": col_p.astype(np.float32),
+        "exist_prob": exist_p.astype(np.float32),
+        "drop_prob": np.zeros(W, dtype=np.float32),
+        "censor_hm_prob": np.zeros((H, W), dtype=np.float32),
+    }
+    col_new = np.full((H, W), 1e-4, dtype=np.float32)
+    col_new += np.exp(-0.5 * ((ys - 50.0) / 2.0) ** 2).astype(np.float32)
+    col_new /= np.sum(col_new, axis=0, keepdims=True)
+    new_raw = {
+        "col_y_prob": col_new,
+        "exist_prob": np.ones(W, dtype=np.float32),
+        "drop_prob": np.zeros(W, dtype=np.float32),
+        "censor_hm_prob": np.zeros((H, W), dtype=np.float32),
+    }
+    blended = _blend_stage3_outputs_near_pins(old_raw, new_raw, pins_dec=[(85.0, 50.0)], sigma_cols=12.0)
+    # Near pin (x=85): new peak at y=50 dominates; far from pin (x=15): old peak at y=20 stays dominant!
+    assert int(np.argmax(blended["col_y_prob"][:, 85])) == 50
+    assert int(np.argmax(blended["col_y_prob"][:, 15])) == 20
+
+    # 4. In-place manual_patch via recompute_from_edits + Streamlit AppTest Patch & Undo round-trip!
+    img = Image.new("RGB", (240, 180), (255, 255, 255))
+    calib = AxisCalibration(
+        x_slope=0.15, x_intercept=-3.0, y_slope=-0.01, y_intercept=1.2,
+        x_residual_px=0.1, y_residual_px=0.1, y_scale="proportion", x_inliers=2, y_inliers=2,
+    )
+    arm0_orig_steps = [(20.0, 20.0), (100.0, 35.0), (180.0, 50.0)]
+    arm0 = ExtractedArm(
+        arm_id=0, label="Drug A", steps_px=list(arm0_orig_steps),
+        times=np.array([0.0, 12.0, 24.0]), values=np.array([1.0, 0.85, 0.70]),
+    )
+    arm1 = ExtractedArm(
+        arm_id=1, label="Control", steps_px=[(20.0, 20.0), (100.0, 50.0), (180.0, 80.0)],
+        times=np.array([0.0, 12.0, 24.0]), values=np.array([1.0, 0.70, 0.40]),
+    )
+    rt = ParsedRiskTable([0.0, 12.0, 24.0], ["Drug A", "Control"], [[100, 80, 50], [100, 65, 30]])
+    state = DigitizationState(
+        source_path=Path("fix_test.png"),
+        source_kind="raster_ml",
+        image=img,
+        calibration=calib,
+        risk_table=rt,
+        extracted_arms=[arm0, arm1],
+    )
+    pipe = KMDigitizePipeline()
+    pipe.recompute_from_edits(state, risk_table=rt)
+
+    # Pure preview helpers work cleanly
+    assert render_curve_edit_base(state, focus_arm_id=0).size == img.size
+    assert render_multi_pin_preview(img, [(60.0, 28.0), (140.0, 42.0)]).size == img.size
+
+    # Streamlit AppTest: drop 2 pins on Arm 0 -> Patch Segment Directly -> verify in-place edit -> Undo!
+    at = AppTest.from_file("app.py", default_timeout=20)
+    at.session_state["km_state"] = state
+    at.session_state["km_elapsed"] = 5.0
+    at.session_state["km_opts"] = {"compare_guyot": False, "run_ensemble": False, "weights_dir": "weights"}
+    at.session_state["km_edit_target_arm_id"] = 0
+    at.session_state["km_edit_pins"] = [(60.0, 30.0), (140.0, 48.0)]
+    at.run()
+    assert not at.exception, f"Fix/Add Curves render exception: {at.exception}"
+
+    patch_btns = [b for b in at.button if "Patch Segment Directly" in b.label]
+    assert patch_btns, "Expected 'Patch Segment Directly (<0.1s)' button in Fix / Add Curves tab"
+    patch_btns[0].click().run()
+    assert not at.exception, f"Direct segment patch exception: {at.exception}"
+
+    patched_state = at.session_state["km_state"]
+    assert len(patched_state.extracted_arms) == 2  # Replaced IN PLACE (no duplicate arm!)
+    assert patched_state.extracted_arms[0].label == "Drug A"  # Label preserved!
+    assert abs((eval_step_curve_y_at_x(patched_state.extracted_arms[0].steps_px, 140.0) or 0.0) - 48.0) < 1e-6
+    assert len(at.session_state["km_curve_undo_stack"]) == 1
+
+    # Click Undo Last Curve Edit -> restores exact original steps_px!
+    undo_btns = [b for b in at.button if "Undo Last Curve Edit" in b.label]
+    assert undo_btns, "Expected 'Undo Last Curve Edit' button"
+    undo_btns[0].click().run()
+    assert not at.exception, f"Undo curve edit exception: {at.exception}"
+    reverted_state = at.session_state["km_state"]
+    assert reverted_state.extracted_arms[0].steps_px == arm0_orig_steps
+    assert len(at.session_state["km_curve_undo_stack"]) == 0

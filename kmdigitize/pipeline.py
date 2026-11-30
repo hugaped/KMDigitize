@@ -30,7 +30,9 @@ from kmdigitize.data_gen.py_generator.simulate_survival import fit_kaplan_meier
 from kmdigitize.ml.decoding.step_decoder import (
     DecodedArmCurve,
     decode_monotonic_step_curve,
+    eval_step_curve_y_at_x,
     extract_and_snap_censoring_peaks,
+    patch_curve_segment_px,
     refine_plateaus_fullres,
 )
 from kmdigitize.ml.onnx_runners import (
@@ -92,6 +94,7 @@ class ExtractedArm:
     n_init_hint: Optional[int] = None             # Optional N parsed from legend label "(n=240)"
     uncertainty_fraction: float = 0.0
     decoded: Optional[DecodedArmCurve] = None
+    stage3_raw: Optional[dict[str, np.ndarray]] = None  # Cached Stage 3 probability maps for fast pin-guided re-decode
 
 
 @dataclass
@@ -703,6 +706,78 @@ def _render_pdf_page(
     return img
 
 
+def _blend_stage3_outputs_near_pins(
+    old_out: dict[str, np.ndarray],
+    new_out: dict[str, np.ndarray],
+    pins_dec: Sequence[tuple[float, float]],
+    sigma_cols: Optional[float] = None,
+) -> dict[str, np.ndarray]:
+    """Spatially blend an existing arm's Stage 3 maps with a pin-reseeded pass.
+
+    Keeps the original arm's probability maps strong far from user pins (so already-accurate
+    sections stay rock-solid) while giving the newly seeded pass dominant weight around every
+    user pin and wherever the original pass missed/clipped the curve tail.
+    """
+    old_col = np.asarray(old_out["col_y_prob"], dtype=np.float32)
+    new_col = np.asarray(new_out["col_y_prob"], dtype=np.float32)
+    if old_col.shape != new_col.shape:
+        return new_out
+
+    H, W = new_col.shape
+    sig = float(sigma_cols) if sigma_cols is not None else max(48.0, 0.14 * float(W))
+    xs = np.arange(W, dtype=np.float32)
+    if pins_dec:
+        w_near = np.zeros(W, dtype=np.float32)
+        for px, _ in pins_dec:
+            w_near = np.maximum(w_near, np.exp(-0.5 * ((xs - float(px)) / sig) ** 2).astype(np.float32))
+    else:
+        w_near = np.ones(W, dtype=np.float32)
+
+    alpha = (0.22 + 0.68 * w_near).astype(np.float32)  # 0.90 at pins, 0.22 far from pins
+    old_ex = np.asarray(old_out["exist_prob"], dtype=np.float32)
+    new_ex = np.asarray(new_out["exist_prob"], dtype=np.float32)
+    tail_missing = (old_ex < 0.45) & (new_ex >= 0.45)
+    alpha = np.where(tail_missing, np.maximum(alpha, 0.90), alpha)
+
+    blended_col = (1.0 - alpha[None, :]) * old_col + alpha[None, :] * new_col
+    blended_col = np.clip(blended_col, 1e-9, 1.0)
+    blended_col /= np.sum(blended_col, axis=0, keepdims=True)
+
+    blended_ex = np.where(
+        w_near > 0.25,
+        np.maximum(old_ex, new_ex),
+        (1.0 - alpha) * old_ex + alpha * new_ex,
+    )
+    blended: dict[str, np.ndarray] = {
+        "col_y_prob": blended_col,
+        "exist_prob": blended_ex.astype(np.float32),
+        "drop_prob": (
+            (1.0 - alpha) * np.asarray(old_out["drop_prob"], dtype=np.float32)
+            + alpha * np.asarray(new_out["drop_prob"], dtype=np.float32)
+        ).astype(np.float32),
+        "censor_hm_prob": (
+            (1.0 - alpha[None, :]) * np.asarray(old_out["censor_hm_prob"], dtype=np.float32)
+            + alpha[None, :] * np.asarray(new_out["censor_hm_prob"], dtype=np.float32)
+        ).astype(np.float32),
+    }
+    if "censor_dens" in old_out and "censor_dens" in new_out:
+        od = np.asarray(old_out["censor_dens"], dtype=np.float32)
+        nd = np.asarray(new_out["censor_dens"], dtype=np.float32)
+        if od.shape == nd.shape:
+            a2 = alpha[None, :] if od.ndim == 2 else alpha[None, None, :]
+            blended["censor_dens"] = ((1.0 - a2) * od + a2 * nd).astype(np.float32)
+    return blended
+
+
+def _compact_stage3_raw(out: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Store compact float32 copies of the Stage 3 probability heads needed for fast pin-guided re-decoding."""
+    keep: dict[str, np.ndarray] = {}
+    for k in ("col_y_prob", "exist_prob", "drop_prob", "censor_hm_prob", "censor_dens"):
+        if k in out and out[k] is not None:
+            keep[k] = np.asarray(out[k], dtype=np.float32).copy()
+    return keep
+
+
 class KMDigitizePipeline:
     """End-to-end 100% offline Kaplan-Meier digitization and IPD reconstruction pipeline."""
 
@@ -1229,12 +1304,14 @@ class KMDigitizePipeline:
         prompt_source: str,
         swatch_box: Optional[BBox] = None,
         seed_xy: Optional[tuple[float, float]] = None,
+        guide_pins: Optional[Sequence[tuple[float, float]]] = None,
     ) -> ExtractedArm:
         dec = decode_monotonic_step_curve(
             col_y_prob=out["col_y_prob"],
             exist_prob=out["exist_prob"],
             drop_prob=out["drop_prob"],
             curve_type=curve_type,
+            guide_pins=guide_pins,
         )
         extract_and_snap_censoring_peaks(
             censor_hm=out["censor_hm_prob"],
@@ -1311,6 +1388,7 @@ class KMDigitizePipeline:
             n_init_hint=extract_n_from_label(label),
             uncertainty_fraction=unc_frac,
             decoded=dec,
+            stage3_raw=_compact_stage3_raw(out),
         )
 
     def _run_stage3(
@@ -1676,6 +1754,9 @@ class KMDigitizePipeline:
         curve_type: Optional[Literal["survival", "cuminc"]] = None,
         start_time: Optional[float] = None,
         add_seed_click_px: Optional[tuple[float, float]] = None,
+        fix_arm_id: Optional[int] = None,
+        guide_pins_px: Optional[Sequence[tuple[float, float]]] = None,
+        pin_mode: Literal["viterbi_snap", "manual_patch"] = "viterbi_snap",
         drop_arm_ids: Optional[Sequence[int]] = None,
         ref_arm_id: Optional[int] = None,
         compare_guyot: bool = False,
@@ -1726,28 +1807,133 @@ class KMDigitizePipeline:
         if n_init_overrides is not None:
             state.n_init_overrides.update(n_init_overrides)
 
-        # Interactive single-click curve addition: runs ONLY 1 Stage 3 Pass-2 call!
-        if add_seed_click_px is not None and state.layout is not None and state.calibration is not None:
-            panel_rgb, crop_x0, crop_y0 = crop_panel_for_stage3(state.image, state.layout.plot_panel)
-            orig_h, orig_w = panel_rgb.shape[:2]
-            seed_dec_x = (add_seed_click_px[0] - crop_x0) * (float(self.stage3.img_width) / float(max(1, orig_w)))
-            seed_dec_y = (add_seed_click_px[1] - crop_y0) * (float(self.stage3.img_height) / float(max(1, orig_h)))
-            out = self.stage3.run(panel_rgb, swatch_rgb=None, seed_xy=(seed_dec_x, seed_dec_y))
-            new_id = max((a.arm_id for a in state.extracted_arms), default=-1) + 1
-            new_arm = self._decode_stage3_output(
-                out=out,
-                panel_rgb=panel_rgb,
-                crop_x0=crop_x0,
-                crop_y0=crop_y0,
-                calib=state.calibration,
-                curve_type=state.curve_type,
-                arm_id=new_id,
-                label=f"Arm {new_id + 1}",
-                color_rgb=(40, 120, 180),
-                prompt_source="user_click",
-                seed_xy=(seed_dec_x, seed_dec_y),
+        # Preserve existing arm -> risk-row assignments before modifying a curve in place
+        existing_row_map: dict[int, Optional[int]] = {m.arm_id: m.risk_row_idx for m in state.arm_matches}
+
+        # Unified curve fixing / pin-guided snapping / direct segment patching / new-arm seeding
+        eff_pins: list[tuple[float, float]] = (
+            [(float(p[0]), float(p[1])) for p in guide_pins_px]
+            if guide_pins_px
+            else ([(float(add_seed_click_px[0]), float(add_seed_click_px[1]))] if add_seed_click_px is not None else [])
+        )
+        added_new_arm = False
+        fixed_existing_arm = False
+        if eff_pins and state.calibration is not None:
+            target_idx = (
+                next((i for i, a in enumerate(state.extracted_arms) if a.arm_id == int(fix_arm_id)), None)
+                if fix_arm_id is not None
+                else None
             )
-            state.extracted_arms.append(new_arm)
+
+            if pin_mode == "manual_patch" and target_idx is not None:
+                # Instant (<0.1s) monotonic segment splice leaving outside segments 100% untouched
+                orig_arm = state.extracted_arms[target_idx]
+                patched_steps = patch_curve_segment_px(
+                    orig_arm.steps_px,
+                    eff_pins,
+                    curve_type=state.curve_type,
+                )
+                orig_arm.steps_px = patched_steps
+                if patched_steps:
+                    xs_p = np.array([p[0] for p in patched_steps], dtype=np.float64)
+                    ys_p = np.array([p[1] for p in patched_steps], dtype=np.float64)
+                    orig_arm.times, orig_arm.values = state.calibration.px_to_data(xs_p, ys_p)
+                # Keep censoring x-times intact and re-snap any censoring y inside the patched window
+                if orig_arm.censor_px and patched_steps:
+                    px_min = min(p[0] for p in eff_pins)
+                    px_max = max(p[0] for p in eff_pins)
+                    new_cpx: list[tuple[float, float]] = []
+                    for cx, cy in orig_arm.censor_px:
+                        if px_min <= cx <= px_max:
+                            y_snap = eval_step_curve_y_at_x(patched_steps, cx)
+                            new_cpx.append((cx, float(y_snap) if y_snap is not None else cy))
+                        else:
+                            new_cpx.append((cx, cy))
+                    orig_arm.censor_px = new_cpx
+                orig_arm.prompt_source = "user_patch"
+                fixed_existing_arm = True
+            else:
+                # Pin-constrained Stage 3 Pass-2 + monotonic Viterbi re-decode (works for both fix-in-place & add-new!)
+                panel_box = (
+                    state.layout.plot_panel
+                    if state.layout is not None
+                    else (state.vector_extraction.plot_panel if state.vector_extraction is not None else None)
+                )
+                if panel_box is not None:
+                    panel_rgb, crop_x0, crop_y0 = crop_panel_for_stage3(state.image, panel_box)
+                    orig_h, orig_w = panel_rgb.shape[:2]
+                    dec_w = float(self.stage3.img_width)
+                    dec_h = float(self.stage3.img_height)
+                    pins_dec = [
+                        (
+                            (px - crop_x0) * (dec_w / float(max(1, orig_w))),
+                            (py - crop_y0) * (dec_h / float(max(1, orig_h))),
+                        )
+                        for px, py in eff_pins
+                    ]
+
+                    if target_idx is not None:
+                        orig_arm = state.extracted_arms[target_idx]
+                        # Choose the pin where the current curve deviated most (or extended past end) as Stage 3 seed!
+                        def _pin_deviation(pin_img: tuple[float, float]) -> float:
+                            px, py = pin_img
+                            if not orig_arm.steps_px:
+                                return 1e6
+                            max_x = max(pt[0] for pt in orig_arm.steps_px)
+                            min_x = min(pt[0] for pt in orig_arm.steps_px)
+                            if px > max_x + 4.0 or px < min_x - 4.0:
+                                return 1e5 + abs(px - max_x)
+                            y_cur = eval_step_curve_y_at_x(orig_arm.steps_px, px)
+                            return abs(py - y_cur) if y_cur is not None else 1e5
+
+                        best_pin_i = int(np.argmax([_pin_deviation(p) for p in eff_pins]))
+                        seed_dec = pins_dec[best_pin_i]
+                        out_new = self.stage3.run(panel_rgb, swatch_rgb=None, seed_xy=seed_dec)
+                        out_use = (
+                            _blend_stage3_outputs_near_pins(orig_arm.stage3_raw, out_new, pins_dec)
+                            if orig_arm.stage3_raw is not None
+                            else out_new
+                        )
+                        updated = self._decode_stage3_output(
+                            out=out_use,
+                            panel_rgb=panel_rgb,
+                            crop_x0=crop_x0,
+                            crop_y0=crop_y0,
+                            calib=state.calibration,
+                            curve_type=state.curve_type,
+                            arm_id=orig_arm.arm_id,
+                            label=orig_arm.label,
+                            color_rgb=orig_arm.color_rgb,
+                            prompt_source="user_click",
+                            swatch_box=orig_arm.swatch_box,
+                            seed_xy=seed_dec,
+                            guide_pins=pins_dec,
+                        )
+                        updated.n_init_hint = orig_arm.n_init_hint
+                        state.extracted_arms[target_idx] = updated
+                        fixed_existing_arm = True
+                    else:
+                        # Brand-new arm: seed at median-x pin & guide Viterbi through all pins
+                        sorted_by_x = sorted(pins_dec, key=lambda p: p[0])
+                        seed_dec = sorted_by_x[len(sorted_by_x) // 2]
+                        out_new = self.stage3.run(panel_rgb, swatch_rgb=None, seed_xy=seed_dec)
+                        new_id = max((a.arm_id for a in state.extracted_arms), default=-1) + 1
+                        new_arm = self._decode_stage3_output(
+                            out=out_new,
+                            panel_rgb=panel_rgb,
+                            crop_x0=crop_x0,
+                            crop_y0=crop_y0,
+                            calib=state.calibration,
+                            curve_type=state.curve_type,
+                            arm_id=new_id,
+                            label=f"Arm {new_id + 1}",
+                            color_rgb=(40, 120, 180),
+                            prompt_source="user_click",
+                            seed_xy=seed_dec,
+                            guide_pins=pins_dec,
+                        )
+                        state.extracted_arms.append(new_arm)
+                        added_new_arm = True
 
         if arm_labels is not None:
             for arm in state.extracted_arms:
@@ -1755,17 +1941,28 @@ class KMDigitizePipeline:
                     arm.label = arm_labels[arm.arm_id]
                     arm.n_init_hint = extract_n_from_label(arm.label)
 
-        if arm_to_risk_row is not None or risk_table is not None or add_seed_click_px is not None or arm_labels is not None or dropped_any:
+        if (
+            arm_to_risk_row is not None
+            or risk_table is not None
+            or added_new_arm
+            or fixed_existing_arm
+            or arm_labels is not None
+            or dropped_any
+        ):
             y_scale = "proportion" if state.source_kind == "vector_pdf" else (
                 state.calibration.y_scale if state.calibration is not None else "proportion"
             )
+            # When fixing an existing arm in place, preserve its prior risk-table row assignment unless explicitly remapped!
+            eff_manual_map = arm_to_risk_row
+            if eff_manual_map is None and fixed_existing_arm and risk_table is None and existing_row_map:
+                eff_manual_map = existing_row_map
             state.arm_matches = match_arms_to_risk_table(
                 state.extracted_arms,
                 state.risk_table,
                 curve_type=state.curve_type,
                 y_scale=y_scale,
                 start_time=state.start_time,
-                manual_mapping=arm_to_risk_row,
+                manual_mapping=eff_manual_map,
             )
 
         self.run_stage4(

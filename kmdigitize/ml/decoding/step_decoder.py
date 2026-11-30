@@ -14,7 +14,7 @@ Also supports:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Literal, Optional
+from typing import Literal, Optional, Sequence
 
 import numpy as np
 from scipy.ndimage import maximum_filter
@@ -61,6 +61,8 @@ def decode_monotonic_step_curve(
     base_step_penalty: float = 2.2,
     drop_bonus: float = 1.6,
     uncertainty_std_thresh_px: float = 3.5,
+    guide_pins: Optional[Sequence[tuple[float, float]]] = None,
+    pin_radius_px: int = 2,
 ) -> DecodedArmCurve:
     """Exact O(W * H) Viterbi dynamic-programming decoder for piecewise-constant monotonic KM curves.
 
@@ -73,24 +75,58 @@ def decode_monotonic_step_curve(
         base_step_penalty: L0 penalty for introducing a step jump on a flat plateau.
         drop_bonus: Reduction in jump penalty when drop_prob[x] is high.
         uncertainty_std_thresh_px: Flag columns whose posterior std(y | x) exceeds this threshold.
+        guide_pins: Optional list of user ``(x_dec, y_dec)`` guide waypoints in decoder grid coordinates.
+            When supplied, extends the decoded span to cover every pin and smoothly pulls the monotonic
+            Viterbi path through ``+-pin_radius_px`` of each pin while still snapping to local neural peaks.
+        pin_radius_px: Soft corridor radius around each guide pin inside which neural probabilities dominate.
     """
     H, W = col_y_prob.shape
     p = np.clip(np.asarray(col_y_prob, dtype=np.float64), 1e-9, 1.0)
     p /= np.sum(p, axis=0, keepdims=True)
     nll = -np.log(p)  # (H, W) unary negative log-likelihood
 
+    clamped_pins: list[tuple[int, float]] = []
+    if guide_pins:
+        for px_raw, py_raw in guide_pins:
+            cx = int(np.clip(round(float(px_raw)), 0, max(0, W - 1)))
+            cy = float(np.clip(float(py_raw), 0.0, float(max(0, H - 1))))
+            clamped_pins.append((cx, cy))
+
     active = np.asarray(exist_prob, dtype=np.float64) >= exist_thresh
     span = _dominant_active_span(active, max_gap_cols=12)
     if span is None:
-        return DecodedArmCurve(
-            steps_px=[],
-            y_per_col=np.zeros(W),
-            active_cols=np.zeros(W, dtype=bool),
-            censor_px=[],
-            dec_h=H,
-        )
+        if len(clamped_pins) >= 2:
+            xs_p = [c for c, _ in clamped_pins]
+            span = (min(xs_p), max(xs_p))
+        elif len(clamped_pins) == 1 and W >= 2:
+            cx0 = clamped_pins[0][0]
+            span = (max(0, cx0 - 1), min(W - 1, cx0 + 1))
+        else:
+            return DecodedArmCurve(
+                steps_px=[],
+                y_per_col=np.zeros(W),
+                active_cols=np.zeros(W, dtype=bool),
+                censor_px=[],
+                dec_h=H,
+            )
 
     x0, x1 = span
+    if clamped_pins:
+        # Extend active curve span to cover all user guide pins (e.g., recovering a clipped tail!)
+        x0 = min(x0, min(c for c, _ in clamped_pins))
+        x1 = max(x1, max(c for c, _ in clamped_pins))
+        y_idx = np.arange(H, dtype=np.float64)
+        rad = float(max(0, int(pin_radius_px)))
+        for cx, cy in clamped_pins:
+            dist = np.abs(y_idx - cy)
+            # Zero-free smooth strong corridor: lets neural peak win inside +-pin_radius_px,
+            # forces monotonic Viterbi path sharply back onto the pinned curve outside the corridor.
+            pin_pen = 28.0 * np.maximum(0.0, dist - rad) ** 1.5 + 1.5 * dist
+            for dx, w_col in ((-1, 0.45), (0, 1.0), (1, 0.45)):
+                cc = cx + dx
+                if 0 <= cc < W:
+                    nll[:, cc] += w_col * pin_pen
+
     span_w = x1 - x0 + 1
     active_span = np.zeros(W, dtype=bool)
     active_span[x0 : x1 + 1] = True
@@ -357,3 +393,98 @@ def refine_plateaus_fullres(
         refined.append((float(x_start_dec * sx), y_est))
 
     return refined
+
+
+def eval_step_curve_y_at_x(steps_px: Sequence[tuple[float, float]], x_query: float) -> Optional[float]:
+    """Evaluate a piecewise-constant right-continuous step curve ``steps_px`` at pixel coordinate ``x_query``."""
+    if not steps_px:
+        return None
+    pts = sorted([(float(x), float(y)) for x, y in steps_px], key=lambda p: p[0])
+    if x_query <= pts[0][0]:
+        return pts[0][1]
+    y_val = pts[0][1]
+    for x, y in pts:
+        if x <= x_query:
+            y_val = y
+        else:
+            break
+    return y_val
+
+
+def patch_curve_segment_px(
+    steps_px: Sequence[tuple[float, float]],
+    patch_points_px: Sequence[tuple[float, float]],
+    curve_type: Literal["survival", "cuminc"] = "survival",
+) -> list[tuple[float, float]]:
+    """Splice user-clicked monotonic step waypoints into an existing curve, leaving outside segments intact.
+
+    Everything strictly before the leftmost patch pin and strictly after the rightmost patch pin is
+    preserved untouched (with only minimal clamping if an adjacent pre-existing error would violate
+    monotonicity with the user's pins). If the rightmost pin extends past the original curve, the tail
+    is cleanly extended to that pin.
+    """
+    if not patch_points_px:
+        return [(float(x), float(y)) for x, y in steps_px]
+
+    # Sort user clicks by x and enforce monotonicity among the user's patch anchors
+    raw_patch = sorted([(float(x), float(y)) for x, y in patch_points_px], key=lambda p: p[0])
+    patch_pts: list[tuple[float, float]] = []
+    for px, py in raw_patch:
+        if not patch_pts:
+            patch_pts.append((px, py))
+            continue
+        prev_x, prev_y = patch_pts[-1]
+        y_mono = max(prev_y, py) if curve_type == "survival" else min(prev_y, py)
+        if abs(px - prev_x) < 0.25:
+            # Replace at virtually identical x (e.g. accidental double-click)
+            patch_pts[-1] = (prev_x, y_mono)
+        else:
+            patch_pts.append((px, y_mono))
+
+    if not steps_px:
+        return patch_pts
+
+    orig = sorted([(float(x), float(y)) for x, y in steps_px], key=lambda p: p[0])
+    px_min = patch_pts[0][0]
+    px_max = patch_pts[-1][0]
+    y_start_anchor = patch_pts[0][1]
+    y_end_anchor = patch_pts[-1][1]
+
+    # 1. Keep everything strictly left of px_min (minimally clamp if an earlier error dipped past y_start_anchor)
+    left_pts: list[tuple[float, float]] = []
+    for x, y in orig:
+        if x < px_min - 1e-6:
+            y_clamped = min(y, y_start_anchor) if curve_type == "survival" else max(y, y_start_anchor)
+            if left_pts:
+                prev_y = left_pts[-1][1]
+                y_clamped = max(prev_y, y_clamped) if curve_type == "survival" else min(prev_y, y_clamped)
+            left_pts.append((x, y_clamped))
+
+    # 2. Keep everything strictly right of px_max (preserving exact tail level at px_max if original continues)
+    right_pts: list[tuple[float, float]] = []
+    orig_max_x = orig[-1][0]
+    if orig_max_x > px_max + 0.5:
+        y_resume = eval_step_curve_y_at_x(orig, px_max)
+        if y_resume is not None:
+            y_resume_c = max(y_end_anchor, y_resume) if curve_type == "survival" else min(y_end_anchor, y_resume)
+            if abs(y_resume_c - y_end_anchor) > 0.25:
+                right_pts.append((px_max + 0.5, y_resume_c))
+        for x, y in orig:
+            if x > px_max + 0.5:
+                y_clamped = max(y_end_anchor, y) if curve_type == "survival" else min(y_end_anchor, y)
+                if right_pts:
+                    prev_y = right_pts[-1][1]
+                    y_clamped = max(prev_y, y_clamped) if curve_type == "survival" else min(prev_y, y_clamped)
+                right_pts.append((x, y_clamped))
+
+    combined = left_pts + patch_pts + right_pts
+    # Compact redundant interior flat points while preserving exact first & last endpoints and every step
+    if len(combined) <= 2:
+        return combined
+    compacted: list[tuple[float, float]] = [combined[0]]
+    for pt in combined[1:-1]:
+        if abs(pt[1] - compacted[-1][1]) > 1e-6:
+            compacted.append(pt)
+    if abs(combined[-1][0] - compacted[-1][0]) > 1e-6 or abs(combined[-1][1] - compacted[-1][1]) > 1e-6:
+        compacted.append(combined[-1])
+    return compacted
