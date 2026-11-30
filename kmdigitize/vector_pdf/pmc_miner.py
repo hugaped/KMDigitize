@@ -25,10 +25,24 @@ from kmdigitize.schema import (
     ArmGroundTruth,
     AxisTick,
     BBox,
-    LayoutAnnotations,
+    CensoringPoint,
+    LayoutBoxes,
+    RiskTableGroundTruth,
+    RiskTableRow,
     SampleMetadata,
 )
 from kmdigitize.vector_pdf.extractor import VectorKMExtraction, extract_km_from_pdf
+
+
+def _hex_to_rgb(color_hex: str) -> tuple[int, int, int]:
+    """Parse '#rrggbb' into an integer (R, G, B) tuple in [0, 255]."""
+    h = (color_hex or "#000000").lstrip("#")
+    if len(h) == 6:
+        try:
+            return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+        except ValueError:
+            pass
+    return (0, 0, 0)
 
 
 def _extraction_to_metadata(
@@ -45,91 +59,121 @@ def _extraction_to_metadata(
     assert ext.plot_panel is not None and ext.calibration is not None
     p = ext.plot_panel
     panel_px = BBox(
-        x1=(p.x1 - crop_x0) * scale_x,
-        y1=(p.y1 - crop_y0) * scale_y,
-        x2=(p.x2 - crop_x0) * scale_x,
-        y2=(p.y2 - crop_y0) * scale_y,
+        x1=max(0.0, (p.x1 - crop_x0) * scale_x),
+        y1=max(0.0, (p.y1 - crop_y0) * scale_y),
+        x2=min(float(img_w), (p.x2 - crop_x0) * scale_x),
+        y2=min(float(img_h), (p.y2 - crop_y0) * scale_y),
     )
 
+    ct = "cuminc" if ext.curve_type in ("cuminc", "cumulative_incidence") else "survival"
+    y_scale = "percent" if ext.calibration.y_scale == "percent" else "proportion"
+    y_mult = 100.0 if y_scale == "percent" else 1.0
+
     arms_gt: list[ArmGroundTruth] = []
-    for arm in ext.arms:
-        y_vals = arm.survivals * 100.0 if ext.calibration.y_scale == "percent" else arm.survivals
+    for idx_arm, arm in enumerate(ext.arms):
+        y_vals = arm.survivals * y_mult
         px_x, px_y = ext.calibration.data_to_px(arm.times, y_vals)
         px_x = (px_x - crop_x0) * scale_x
         px_y = (px_y - crop_y0) * scale_y
 
-        c_px_x: list[float] = []
-        c_px_y: list[float] = []
+        censor_pts: list[CensoringPoint] = []
         if len(arm.censoring_times) > 0:
-            # Interpolate step survival at censoring times
             idx = np.clip(np.searchsorted(arm.times, arm.censoring_times, side="right") - 1, 0, len(arm.survivals) - 1)
             c_s = arm.survivals[idx]
-            cy_vals = c_s * 100.0 if ext.calibration.y_scale == "percent" else c_s
+            cy_vals = c_s * y_mult
             cx_pdf, cy_pdf = ext.calibration.data_to_px(arm.censoring_times, cy_vals)
-            c_px_x = [float((v - crop_x0) * scale_x) for v in cx_pdf]
-            c_px_y = [float((v - crop_y0) * scale_y) for v in cy_pdf]
+            for ct_val, cs_val, cxv, cyv in zip(arm.censoring_times.tolist(), c_s.tolist(), cx_pdf.tolist(), cy_pdf.tolist()):
+                censor_pts.append(
+                    CensoringPoint(
+                        time=float(ct_val),
+                        survival=float(cs_val),
+                        n_censor=1,
+                        px_x=float((cxv - crop_x0) * scale_x),
+                        px_y=float((cyv - crop_y0) * scale_y),
+                    )
+                )
+
+        n_init_val = 100
+        if idx_arm < len(ext.risk_table_rows) and ext.risk_table_rows[idx_arm]:
+            n_init_val = max(1, int(ext.risk_table_rows[idx_arm][0]))
 
         arms_gt.append(
             ArmGroundTruth(
-                arm_index=arm.arm_index,
+                arm_id=int(arm.arm_index),
                 label=arm.label,
-                color_hex=arm.color_hex,
-                linestyle=arm.dashes,
+                color_rgb=_hex_to_rgb(arm.color_hex),
+                linetype=arm.dashes or "solid",
                 linewidth_pt=1.5,
-                curve_px_x=[float(v) for v in px_x],
-                curve_px_y=[float(v) for v in px_y],
-                curve_times=[float(v) for v in arm.times],
-                curve_survivals=[float(v) for v in arm.survivals],
-                censor_px_x=c_px_x,
-                censor_px_y=c_px_y,
-                censor_times=[float(v) for v in arm.censoring_times],
+                n_init=n_init_val,
+                steps_data=[(float(t), float(s)) for t, s in zip(arm.times.tolist(), arm.survivals.tolist())],
+                steps_px=[(float(x), float(y)) for x, y in zip(px_x.tolist(), px_y.tolist())],
+                censoring=censor_pts,
             )
         )
 
     # Synthesize dense calibration ticks along the exact vector spines
-    t_min = float(min(a.times.min() for a in ext.arms))
-    t_max = float(max(a.times.max() for a in ext.arms))
+    t_min = float(min(a.times.min() for a in ext.arms)) if ext.arms else 0.0
+    t_max = float(max(a.times.max() for a in ext.arms)) if ext.arms else 1.0
     x_ticks: list[AxisTick] = []
     for tv in np.linspace(t_min, t_max, 5):
         tx_pdf, _ = ext.calibration.data_to_px(tv, 0.0)
         x_ticks.append(
             AxisTick(
                 value=float(tv),
-                label_text=f"{tv:.1f}",
+                label=f"{tv:.1f}",
                 tick_px_x=float((float(tx_pdf) - crop_x0) * scale_x),
                 tick_px_y=panel_px.y2,
             )
         )
-    y_lo, y_hi = (0.0, 100.0) if ext.calibration.y_scale == "percent" else (0.0, 1.0)
+    y_lo, y_hi = (0.0, 100.0) if y_scale == "percent" else (0.0, 1.0)
     y_ticks: list[AxisTick] = []
     for yv in np.linspace(y_lo, y_hi, 5):
         _, ty_pdf = ext.calibration.data_to_px(0.0, yv)
         y_ticks.append(
             AxisTick(
                 value=float(yv),
-                label_text=f"{yv:.2f}",
+                label=f"{yv:.2f}",
                 tick_px_x=panel_px.x1,
                 tick_px_y=float((float(ty_pdf) - crop_y0) * scale_y),
             )
         )
 
+    rt_gt = RiskTableGroundTruth(present=False, style="none")
+    if ext.risk_table_times and ext.risk_table_rows:
+        rt_rows = [
+            RiskTableRow(
+                arm_id=i,
+                label=arms_gt[i].label if i < len(arms_gt) else f"Arm {i + 1}",
+                n_risk=[int(v) for v in row],
+                cell_texts=[str(int(v)) for v in row],
+            )
+            for i, row in enumerate(ext.risk_table_rows)
+        ]
+        rt_gt = RiskTableGroundTruth(
+            present=True,
+            style="absolute",
+            timepoints=[float(v) for v in ext.risk_table_times],
+            rows=rt_rows,
+        )
+
     return SampleMetadata(
         sample_id=sample_id,
         engine="pmc_vector_mined",
-        style_preset="real_vector_pdf",
-        curve_type=ext.curve_type,
+        difficulty_tags=["real_vector_pdf"],
+        curve_type=ct,
         image_width=img_w,
         image_height=img_h,
         image_file="image.jpg",
-        y_scale=ext.calibration.y_scale,
-        y_min=y_lo,
-        y_max=y_hi,
-        x_min=t_min,
-        x_max=t_max,
-        layout=LayoutAnnotations(plot_panel=panel_px),
+        y_scale=y_scale,
+        x_limits=(t_min, t_max),
+        y_limits=(y_lo, y_hi),
+        censor_ticks_drawn=any(len(a.censoring) > 0 for a in arms_gt),
+        layout=LayoutBoxes(plot_panel=panel_px),
         x_ticks=x_ticks,
         y_ticks=y_ticks,
         arms=arms_gt,
+        risk_table=rt_gt,
+        ipd_file=None,
     )
 
 
@@ -189,23 +233,22 @@ def mine_pdf_directory(
                         crop_x0=float(clip.x0),
                         crop_y0=float(clip.y0),
                     )
-                    # Rasterize thin exact arm masks & censoring keypoints from vector GT
+                    # Rasterize thin exact arm masks & censoring keypoints [px_x, px_y, arm_id] from vector GT
                     arm_masks = np.zeros((len(meta.arms), pix.height, pix.width), dtype=np.uint8)
                     censor_rows: list[list[float]] = []
                     for k_arm, agt in enumerate(meta.arms):
-                        xs = np.asarray(agt.curve_px_x, dtype=np.float64)
-                        ys = np.asarray(agt.curve_px_y, dtype=np.float64)
-                        for j in range(len(xs) - 1):
-                            x0i, y0i = int(round(xs[j])), int(round(ys[j]))
-                            x1i, y1i = int(round(xs[j + 1])), int(round(ys[j + 1]))
+                        pts = agt.steps_px
+                        for j in range(len(pts) - 1):
+                            x0i, y0i = int(round(pts[j][0])), int(round(pts[j][1]))
+                            x1i, y1i = int(round(pts[j + 1][0])), int(round(pts[j + 1][1]))
                             if abs(y1i - y0i) <= 1 and 0 <= y0i < pix.height:
                                 xa, xb = max(0, min(x0i, x1i)), min(pix.width - 1, max(x0i, x1i))
                                 arm_masks[k_arm, max(0, y0i - 1) : min(pix.height, y0i + 2), xa : xb + 1] = 255
                             elif abs(x1i - x0i) <= 1 and 0 <= x0i < pix.width:
                                 ya, yb = max(0, min(y0i, y1i)), min(pix.height - 1, max(y0i, y1i))
                                 arm_masks[k_arm, ya : yb + 1, max(0, x0i - 1) : min(pix.width, x0i + 2)] = 255
-                        for cxp, cyp in zip(agt.censor_px_x, agt.censor_px_y):
-                            censor_rows.append([float(k_arm), float(cxp), float(cyp)])
+                        for cp in agt.censoring:
+                            censor_rows.append([float(cp.px_x), float(cp.px_y), float(agt.arm_id)])
                     censor_kps = (
                         np.asarray(censor_rows, dtype=np.float32)
                         if censor_rows

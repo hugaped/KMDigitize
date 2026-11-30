@@ -72,12 +72,29 @@ def fit_kaplan_meier(
     status: np.ndarray,
     start_time: float = 0.0,
 ) -> dict[str, np.ndarray | Optional[float]]:
-    """Compute exact Kaplan-Meier survival curve and Greenwood log-log 95% CIs."""
+    """Compute exact Kaplan-Meier survival curve and Greenwood log-log 95% CIs in O(N log N)."""
     times = np.asarray(times, dtype=np.float64)
     status = np.asarray(status, dtype=np.int32)
     n_total = len(times)
+    if n_total == 0:
+        return {
+            "times": np.asarray([float(start_time)], dtype=np.float64),
+            "survival": np.asarray([1.0], dtype=np.float64),
+            "ci_lower": np.asarray([1.0], dtype=np.float64),
+            "ci_upper": np.asarray([1.0], dtype=np.float64),
+            "n_risk": np.asarray([0], dtype=np.int32),
+            "n_event": np.asarray([0], dtype=np.int32),
+            "n_censor": np.asarray([0], dtype=np.int32),
+            "median_true": None,
+        }
 
-    uniq_times = np.unique(times)
+    order = np.argsort(times, kind="mergesort")
+    t_sorted = times[order]
+    s_sorted = status[order]
+    uniq_times, first_idx, counts = np.unique(t_sorted, return_index=True, return_counts=True)
+    ev_per_t = np.add.reduceat((s_sorted == 1).astype(np.int64), first_idx)
+    cens_per_t = counts - ev_per_t
+
     out_times = [float(start_time)]
     out_surv = [1.0]
     out_lo = [1.0]
@@ -89,11 +106,11 @@ def fit_kaplan_meier(
     n_at_risk = n_total
     surv = 1.0
     greenwood_sum = 0.0
+    z = 1.959963984540054
 
-    for t in uniq_times:
-        mask = times == t
-        d_i = int(np.sum(status[mask] == 1))
-        c_i = int(np.sum(status[mask] == 0))
+    for t, d_i_raw, c_i_raw in zip(uniq_times.tolist(), ev_per_t.tolist(), cens_per_t.tolist()):
+        d_i = int(d_i_raw)
+        c_i = int(c_i_raw)
 
         if n_at_risk > 0 and d_i > 0:
             surv *= 1.0 - d_i / n_at_risk
@@ -102,7 +119,6 @@ def fit_kaplan_meier(
 
         if 0.0 < surv < 1.0 and greenwood_sum > 0.0:
             se_log_neglog = np.sqrt(greenwood_sum) / abs(np.log(surv))
-            z = 1.959963984540054
             lo = float(np.clip(surv ** np.exp(z * se_log_neglog), 0.0, 1.0))
             hi = float(np.clip(surv ** np.exp(-z * se_log_neglog), 0.0, 1.0))
         elif surv >= 1.0:
@@ -298,9 +314,8 @@ def simulate_study(rng: np.random.Generator, hard_case: bool = False) -> Simulat
     )
 
     if cohort_mode == "large_registry":
-        # Large N (1,200 - 18,000) to generate realistic comma-formatted risk tables (e.g., 17,662)!
+        # Full exact large-N simulation (1,200 - 6,000) so IPD, KM step heights, and comma risk tables match identically!
         n1 = int(rng.integers(1200, 6000))
-        sim_cap_n = 750  # Simulate 750 exact steps and scale displayed risk counts cleanly if desired
     else:
         regime_n = str(rng.choice(["small", "medium", "large"], p=[0.24, 0.54, 0.22]))
         if regime_n == "small":
@@ -309,7 +324,6 @@ def simulate_study(rng: np.random.Generator, hard_case: bool = False) -> Simulat
             n1 = int(rng.integers(60, 260))
         else:
             n1 = int(rng.integers(260, 700))
-        sim_cap_n = n1
 
     arm_ns = [n1]
     for _ in range(1, n_arms):
@@ -387,8 +401,8 @@ def simulate_study(rng: np.random.Generator, hard_case: bool = False) -> Simulat
 
     for arm_id in range(n_arms):
         n_disp = arm_ns[arm_id]
-        n_sim = min(n_disp, sim_cap_n) if cohort_mode == "large_registry" else n_disp
-        scale_factor = float(n_disp) / float(n_sim)
+        n_sim = n_disp
+        scale_factor = 1.0
 
         if include_flat_100_arm and arm_id == n_arms - 1:
             # Zero-event arm staying completely flat at 1.0 (like CheckMate 816 Chemo pCR!)

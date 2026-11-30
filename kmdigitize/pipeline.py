@@ -399,11 +399,14 @@ def _survival_vs_risk_consistency(
     curve_type: Literal["survival", "cuminc"],
     y_scale: Literal["proportion", "percent"],
     start_time: float = 0.0,
+    study_retention_at_t: Optional[dict[float, float]] = None,
 ) -> float:
     """Score consistency in [0, 1] between a curve's S(t) trajectory and a risk-table row's n_risk(t)/n_0.
 
     Under non-negative censoring, n_risk(t) / n_0 <= S(t) (up to small discretization noise).
-    A row whose n_risk(t)/n_0 strongly exceeds S(t) is physically inconsistent with that arm!
+    When ``study_retention_at_t`` (estimated shared administrative retention 1 - C(t) across arms)
+    is provided, compares ``n_risk(t)/n_0`` against ``S(t) * retention(t)`` so higher-survival arms
+    naturally align with higher risk-fraction rows rather than lower-survival curves!
     """
     valid = [(float(rt), int(nr)) for rt, nr in zip(risk_times, risk_counts) if nr is not None]
     if len(valid) < 2 or valid[0][1] <= 0 or len(arm.times) < 2:
@@ -415,13 +418,15 @@ def _survival_vs_risk_consistency(
     for rt, nr in valid[1:]:
         r_frac = float(nr) / n0
         s_at = _km_eval_at(t_norm, s_norm, rt)
-        # Positive violation when risk fraction significantly exceeds survival (impossible without negative censoring!)
-        violations.append(max(0.0, r_frac - s_at - 0.03))
-        gaps.append(abs(s_at - r_frac))
+        # Positive violation when risk fraction exceeds survival (impossible without negative censoring!)
+        violations.append(max(0.0, r_frac - s_at - 0.015))
+        ret = study_retention_at_t.get(rt, 1.0) if study_retention_at_t is not None else 1.0
+        expected_r = s_at * ret
+        gaps.append(abs(expected_r - r_frac))
     mean_viol = float(np.mean(violations))
     mean_gap = float(np.mean(gaps))
-    # Heavy penalty for physical violations, mild preference for closely aligned drop rates
-    return float(np.clip(np.exp(-8.0 * mean_viol) * np.exp(-1.2 * mean_gap), 0.0, 1.0))
+    # Heavy penalty for physical violations + preference for shared-censoring alignment
+    return float(np.clip(np.exp(-12.0 * mean_viol) * np.exp(-3.0 * mean_gap), 0.0, 1.0))
 
 
 def match_arms_to_risk_table(
@@ -489,13 +494,40 @@ def match_arms_to_risk_table(
                 )
         return out
 
+    # Estimate study-wide administrative retention 1 - C(t) = mean(r_frac(t)) / mean(S(t)) across arms
+    study_ret: Optional[dict[float, float]] = None
+    if n_arms >= 2 and n_rows >= 2 and risk_table.timepoints:
+        prep_curves = [
+            _prepare_curve(a.times, a.values, curve_type=curve_type, y_scale=y_scale, start_time=start_time)
+            for a in arms
+            if len(a.times) >= 2
+        ]
+        if prep_curves:
+            ret_map: dict[float, float] = {}
+            for col_j, rt in enumerate(risk_table.timepoints):
+                r_fracs = []
+                for row in risk_table.n_risk_matrix:
+                    if row and row[0] is not None and row[0] > 0 and col_j < len(row) and row[col_j] is not None:
+                        r_fracs.append(float(row[col_j]) / float(row[0]))
+                s_vals = [_km_eval_at(tn, sn, float(rt)) for tn, sn in prep_curves]
+                if r_fracs and s_vals and float(np.mean(s_vals)) > 0.05:
+                    ret_map[float(rt)] = float(np.clip(float(np.mean(r_fracs)) / float(np.mean(s_vals)), 0.05, 1.0))
+            if ret_map:
+                study_ret = ret_map
+
     text_mat = np.zeros((n_arms, n_rows), dtype=np.float64)
     stat_mat = np.zeros((n_arms, n_rows), dtype=np.float64)
     for i, arm in enumerate(arms):
         for j in range(n_rows):
             text_mat[i, j] = _text_similarity(arm.label, risk_table.row_labels[j])
             stat_mat[i, j] = _survival_vs_risk_consistency(
-                arm, risk_table.timepoints, risk_table.n_risk_matrix[j], curve_type, y_scale, start_time=start_time
+                arm,
+                risk_table.timepoints,
+                risk_table.n_risk_matrix[j],
+                curve_type,
+                y_scale,
+                start_time=start_time,
+                study_retention_at_t=study_ret,
             )
 
     # Combined score: strong weight on text similarity when available + statistical drop consistency
@@ -750,10 +782,11 @@ class KMDigitizePipeline:
                 va.times, va.survivals * (100.0 if calib.y_scale == "percent" else 1.0)
             )
             steps_px = [(float(x), float(y)) for x, y in zip(px_x.tolist(), px_y.tolist())]
+            h_col = (va.color_hex or "#000000").lstrip("#")
             rgb = (
-                int(round(va.color_rgb[0] * 255)),
-                int(round(va.color_rgb[1] * 255)),
-                int(round(va.color_rgb[2] * 255)),
+                (int(h_col[0:2], 16), int(h_col[2:4], 16), int(h_col[4:6], 16))
+                if len(h_col) == 6
+                else (30, 90, 180)
             )
             arms.append(
                 ExtractedArm(
@@ -1378,6 +1411,7 @@ class KMDigitizePipeline:
         run_ensemble: bool = False,
         ensemble_samples: int = 25,
         landmark_times: Optional[list[float]] = None,
+        ref_arm_id: Optional[int] = None,
     ) -> None:
         """Run Stage 4 IPD reconstruction & summary stats on current state (re-runnable in <1s after edits!)."""
         state.direct_curve_summaries = []
@@ -1536,7 +1570,14 @@ class KMDigitizePipeline:
 
         if c_dfs:
             state.ipd_constrained = pd.concat(c_dfs, ignore_index=True)
-            ref_id = int(state.ipd_constrained["arm_id"].min())
+            avail_ids = sorted(int(v) for v in state.ipd_constrained["arm_id"].unique())
+            if ref_arm_id is not None and int(ref_arm_id) in avail_ids:
+                ref_id = int(ref_arm_id)
+            else:
+                # Default to lowest arm_id that has >= 1 event so a flat 0-event arm doesn't separate all pairwise HRs
+                ev_counts = state.ipd_constrained.groupby("arm_id")["status"].sum().to_dict()
+                non_zero = [aid for aid in avail_ids if int(ev_counts.get(aid, 0)) > 0]
+                ref_id = non_zero[0] if non_zero else avail_ids[0]
             state.arm_summaries, state.pairwise_comparisons = compute_study_summary(
                 state.ipd_constrained,
                 landmark_times=landmark_times,
@@ -1558,11 +1599,22 @@ class KMDigitizePipeline:
         curve_type: Optional[Literal["survival", "cuminc"]] = None,
         start_time: Optional[float] = None,
         add_seed_click_px: Optional[tuple[float, float]] = None,
+        drop_arm_ids: Optional[Sequence[int]] = None,
+        ref_arm_id: Optional[int] = None,
         compare_guyot: bool = False,
         run_ensemble: bool = False,
+        ensemble_samples: int = 25,
         landmark_times: Optional[list[float]] = None,
     ) -> DigitizationState:
         """Incrementally apply user edits and re-run ONLY affected downstream steps (<1s for math edits!)."""
+        dropped_any = False
+        if drop_arm_ids:
+            drop_set = {int(aid) for aid in drop_arm_ids}
+            prev_n = len(state.extracted_arms)
+            state.extracted_arms = [a for a in state.extracted_arms if a.arm_id not in drop_set]
+            for aid in drop_set:
+                state.n_init_overrides.pop(aid, None)
+            dropped_any = len(state.extracted_arms) != prev_n
         recalibrated = False
         if x_ticks_obs is not None:
             state.x_ticks_obs = x_ticks_obs
@@ -1626,7 +1678,7 @@ class KMDigitizePipeline:
                     arm.label = arm_labels[arm.arm_id]
                     arm.n_init_hint = extract_n_from_label(arm.label)
 
-        if arm_to_risk_row is not None or risk_table is not None or add_seed_click_px is not None or arm_labels is not None:
+        if arm_to_risk_row is not None or risk_table is not None or add_seed_click_px is not None or arm_labels is not None or dropped_any:
             y_scale = "proportion" if state.source_kind == "vector_pdf" else (
                 state.calibration.y_scale if state.calibration is not None else "proportion"
             )
@@ -1643,7 +1695,9 @@ class KMDigitizePipeline:
             state,
             compare_guyot=compare_guyot,
             run_ensemble=run_ensemble,
+            ensemble_samples=ensemble_samples,
             landmark_times=landmark_times,
+            ref_arm_id=ref_arm_id,
         )
         return state
 
