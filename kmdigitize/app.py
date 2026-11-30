@@ -9,6 +9,7 @@ or:
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import tempfile
@@ -62,6 +63,22 @@ def parse_landmark_text(raw: str) -> Optional[list[float]]:
     return vals if vals else None
 
 
+def crop_pil_by_frac(
+    img: Image.Image,
+    crop_box_frac: Optional[tuple[float, float, float, float]],
+) -> Image.Image:
+    """Return the exact cropped sub-image for fractional box ``(fx1, fy1, fx2, fy2)``."""
+    if crop_box_frac is None:
+        return img.convert("RGB")
+    fx1, fy1, fx2, fy2 = crop_box_frac
+    w, h = img.size
+    x1 = max(0, min(w - 2, int(round(fx1 * w))))
+    y1 = max(0, min(h - 2, int(round(fy1 * h))))
+    x2 = max(x1 + 2, min(w, int(round(fx2 * w))))
+    y2 = max(y1 + 2, min(h, int(round(fy2 * h))))
+    return img.convert("RGB").crop((x1, y1, x2, y2))
+
+
 def render_crop_preview(
     img: Image.Image,
     crop_box_frac: tuple[float, float, float, float],
@@ -90,6 +107,179 @@ def render_seed_crosshair_preview(img: Image.Image, seed_x: float, seed_y: float
     draw.line([(x, y - r), (x, y + r)], fill=(230, 57, 70), width=3)
     draw.ellipse([(x - r // 2, y - r // 2), (x + r // 2, y + r // 2)], outline=(230, 57, 70), width=2)
     return prev
+
+
+def render_calibration_overlay(state: DigitizationState) -> Image.Image:
+    """Render visual axis-tick calibration overlay showing exact X/Y tick pixels and parsed values."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    img_arr = np.asarray(state.image.convert("RGB"))
+    h, w = img_arr.shape[:2]
+    fig, ax = plt.subplots(figsize=(max(7.0, w / 120.0), max(4.8, h / 120.0)), dpi=135)
+    ax.imshow(img_arr)
+    ax.set_xlim(0, w)
+    ax.set_ylim(h, 0)
+    # Keep pixel axes visible so users can easily read (x_px, y_px) when adding a missing tick!
+    ax.set_xlabel("Image X (pixels)", fontsize=8)
+    ax.set_ylabel("Image Y (pixels)", fontsize=8)
+    ax.tick_params(labelsize=7)
+
+    panel = state.layout.plot_panel if state.layout is not None else None
+    spine_x_y = state.spine.x_spine_y if state.spine is not None else (panel.y2 if panel else h * 0.8)
+    spine_y_x = state.spine.y_spine_x if state.spine is not None else (panel.x1 if panel else w * 0.12)
+
+    for obs in state.x_ticks_obs:
+        if obs.parsed_value is None:
+            continue
+        ax.axvline(obs.px, color="#00B4D8", linestyle=":", linewidth=0.9, alpha=0.65)
+        ax.scatter([obs.px], [spine_x_y], color="#E76F51", edgecolor="white", s=46, zorder=6)
+        ax.text(
+            obs.px,
+            min(h - 6, spine_x_y + 14),
+            f"{obs.parsed_value:g}\n({obs.px:.0f}px)",
+            color="#B51700",
+            fontsize=6.5,
+            ha="center",
+            va="top",
+            bbox={"boxstyle": "round,pad=0.15", "facecolor": "white", "alpha": 0.82, "edgecolor": "#E76F51", "linewidth": 0.6},
+            zorder=7,
+        )
+
+    for obs in state.y_ticks_obs:
+        if obs.parsed_value is None:
+            continue
+        ax.axhline(obs.px, color="#9B5DE5", linestyle=":", linewidth=0.9, alpha=0.60)
+        ax.scatter([spine_y_x], [obs.px], color="#2A9D8F", edgecolor="white", s=46, zorder=6)
+        ax.text(
+            max(4, spine_y_x - 10),
+            obs.px,
+            f"{obs.parsed_value:g} ({obs.px:.0f}px)",
+            color="#11645A",
+            fontsize=6.5,
+            ha="right",
+            va="center",
+            bbox={"boxstyle": "round,pad=0.15", "facecolor": "white", "alpha": 0.82, "edgecolor": "#2A9D8F", "linewidth": 0.6},
+            zorder=7,
+        )
+
+    ax.set_title("Axis Calibration Check — Orange = X-ticks (Time), Green = Y-ticks (Survival / Incidence)", fontsize=9, pad=5)
+    fig.tight_layout(pad=0.35)
+    fig.canvas.draw()
+    buf = np.asarray(fig.canvas.buffer_rgba())[:, :, :3].copy()
+    plt.close(fig)
+    return Image.fromarray(buf, mode="RGB")
+
+
+def extract_box_crop_from_plotly_event(
+    event: Any,
+    img_w: int,
+    img_h: int,
+) -> Optional[tuple[float, float, float, float]]:
+    """Extract normalized ``(fx1, fy1, fx2, fy2)`` crop rectangle from a Plotly box-selection event."""
+    if not event:
+        return None
+    sel = event.get("selection") if isinstance(event, dict) else getattr(event, "selection", None)
+    if not sel:
+        return None
+
+    xs: list[float] = []
+    ys: list[float] = []
+    boxes = sel.get("box", []) if isinstance(sel, dict) else getattr(sel, "box", [])
+    if boxes:
+        b0 = boxes[0]
+        bx = b0.get("x") if isinstance(b0, dict) else getattr(b0, "x", None)
+        by = b0.get("y") if isinstance(b0, dict) else getattr(b0, "y", None)
+        if bx and by and len(bx) >= 2 and len(by) >= 2:
+            xs = [float(bx[0]), float(bx[1])]
+            ys = [float(by[0]), float(by[1])]
+
+    if not xs:
+        pts = sel.get("points", []) if isinstance(sel, dict) else getattr(sel, "points", [])
+        if len(pts) >= 2:
+            xs = [float(p["x"]) for p in pts if "x" in p]
+            ys = [float(p["y"]) for p in pts if "y" in p]
+
+    if len(xs) < 2 or len(ys) < 2:
+        return None
+
+    x1 = max(0.0, min(float(img_w), min(xs)))
+    x2 = max(0.0, min(float(img_w), max(xs)))
+    y1 = max(0.0, min(float(img_h), min(ys)))
+    y2 = max(0.0, min(float(img_h), max(ys)))
+    if (x2 - x1) < max(16.0, 0.04 * img_w) or (y2 - y1) < max(16.0, 0.04 * img_h):
+        return None
+    return (x1 / float(img_w), y1 / float(img_h), x2 / float(img_w), y2 / float(img_h))
+
+
+def extract_seed_xy_from_plotly_event(event: Any) -> Optional[tuple[float, float]]:
+    """Extract clicked pixel ``(x, y)`` (or box center) from a Plotly point/box selection event."""
+    if not event:
+        return None
+    sel = event.get("selection") if isinstance(event, dict) else getattr(event, "selection", None)
+    if not sel:
+        return None
+
+    boxes = sel.get("box", []) if isinstance(sel, dict) else getattr(sel, "box", [])
+    if boxes:
+        b0 = boxes[0]
+        bx = b0.get("x") if isinstance(b0, dict) else getattr(b0, "x", None)
+        by = b0.get("y") if isinstance(b0, dict) else getattr(b0, "y", None)
+        if bx and by and len(bx) >= 2 and len(by) >= 2:
+            return (0.5 * (float(bx[0]) + float(bx[1])), 0.5 * (float(by[0]) + float(by[1])))
+
+    pts = sel.get("points", []) if isinstance(sel, dict) else getattr(sel, "points", [])
+    if pts:
+        # Average selected point(s) cleanly (single click -> exact point!)
+        xs = [float(p["x"]) for p in pts if "x" in p]
+        ys = [float(p["y"]) for p in pts if "y" in p]
+        if xs and ys:
+            return (float(np.mean(xs)), float(np.mean(ys)))
+    return None
+
+
+def format_pairwise_row(comp: Any, invert: bool = False) -> dict[str, Any]:
+    """Format one ``PairwiseComparisonStats`` row cleanly, optionally inverting HR & 95% CI."""
+    if not comp.cox_converged or not np.isfinite(comp.hazard_ratio) or comp.hazard_ratio <= 0:
+        contrast = (
+            f"{comp.ref_arm_label} vs {comp.comp_arm_label}"
+            if invert
+            else f"{comp.comp_arm_label} vs {comp.ref_arm_label}"
+        )
+        return {
+            "Contrast (Arm vs Ref)": contrast,
+            "Reference Arm": comp.comp_arm_label if invert else comp.ref_arm_label,
+            "Cox HR": "Not converged (separation)",
+            "95% CI": "—",
+            "Cox p": "—",
+            "Log-rank χ²": round(float(comp.logrank_chi2), 2),
+            "Log-rank p": f"{float(comp.logrank_p_value):.4g}",
+        }
+
+    if invert:
+        hr = 1.0 / float(comp.hazard_ratio)
+        lo = 1.0 / float(comp.hr_ci_upper) if (np.isfinite(comp.hr_ci_upper) and comp.hr_ci_upper > 0) else float("nan")
+        hi = 1.0 / float(comp.hr_ci_lower) if (np.isfinite(comp.hr_ci_lower) and comp.hr_ci_lower > 0) else float("nan")
+        contrast = f"{comp.ref_arm_label} vs {comp.comp_arm_label}"
+        ref_lbl = comp.comp_arm_label
+    else:
+        hr = float(comp.hazard_ratio)
+        lo = float(comp.hr_ci_lower)
+        hi = float(comp.hr_ci_upper)
+        contrast = f"{comp.comp_arm_label} vs {comp.ref_arm_label}"
+        ref_lbl = comp.ref_arm_label
+
+    ci_str = f"{lo:.2f}–{hi:.2f}" if (np.isfinite(lo) and np.isfinite(hi)) else "—"
+    return {
+        "Contrast (Arm vs Ref)": contrast,
+        "Reference Arm": ref_lbl,
+        "Cox HR": f"{hr:.2f}",
+        "95% CI": ci_str,
+        "Cox p": f"{float(comp.cox_p_value):.4g}",
+        "Log-rank χ²": round(float(comp.logrank_chi2), 2),
+        "Log-rank p": f"{float(comp.logrank_p_value):.4g}",
+    }
 
 
 def risk_table_to_dataframe(rt: Optional[ParsedRiskTable]) -> tuple[pd.DataFrame, list[float]]:
@@ -192,7 +382,7 @@ def build_export_zip_bytes(state: DigitizationState) -> tuple[bytes, dict[str, b
         written = export_outputs(state, Path(tmpdir))
         zip_buf = io.BytesIO()
         with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for key, path in written.items():
+            for _key, path in written.items():
                 if path.exists():
                     data = path.read_bytes()
                     file_bytes[path.name] = data
@@ -216,6 +406,118 @@ def load_pdf_preview(pdf_bytes: bytes, page_index: int, dpi: int = 160) -> tuple
         doc.close()
 
 
+def _make_clickable_plotly_image(
+    img: Image.Image,
+    dragmode: str,
+    grid_nx: int,
+    grid_ny: int,
+    x_bounds: Optional[tuple[float, float]] = None,
+    y_bounds: Optional[tuple[float, float]] = None,
+    marker_xy: Optional[tuple[float, float]] = None,
+    max_height: int = 580,
+) -> Any:
+    """Build an interactive offline Plotly figure over ``img`` with an SVG clickable/box-selectable grid (<1000 pts)."""
+    import plotly.graph_objects as go
+
+    arr = np.asarray(img.convert("RGB"))
+    img_h, img_w = arr.shape[:2]
+    x0, x1 = x_bounds if x_bounds is not None else (0.0, float(img_w))
+    y0, y1 = y_bounds if y_bounds is not None else (0.0, float(img_h))
+
+    gx = np.linspace(x0, x1, max(4, grid_nx))
+    gy = np.linspace(y0, y1, max(4, grid_ny))
+    gxx, gyy = np.meshgrid(gx, gy)
+
+    fig = go.Figure()
+    fig.add_trace(go.Image(z=arr))
+    fig.add_trace(
+        go.Scatter(
+            x=gxx.ravel(),
+            y=gyy.ravel(),
+            mode="markers",
+            marker={"size": 24, "symbol": "square", "color": "rgba(255,255,255,0.005)"},
+            hovertemplate="x=%{x:.0f} px, y=%{y:.0f} px<extra></extra>",
+            showlegend=False,
+        )
+    )
+    if marker_xy is not None:
+        fig.add_trace(
+            go.Scatter(
+                x=[float(marker_xy[0])],
+                y=[float(marker_xy[1])],
+                mode="markers",
+                marker={
+                    "symbol": "cross-thin-open",
+                    "size": 22,
+                    "color": "#E63946",
+                    "line": {"width": 3, "color": "#E63946"},
+                },
+                name="Selected seed",
+                hoverinfo="skip",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=[float(marker_xy[0])],
+                y=[float(marker_xy[1])],
+                mode="markers",
+                marker={
+                    "symbol": "circle-open",
+                    "size": 18,
+                    "color": "#FFFFFF",
+                    "line": {"width": 2, "color": "#E63946"},
+                },
+                showlegend=False,
+                hoverinfo="skip",
+            )
+        )
+
+    disp_h = int(np.clip(round(img_h * (780.0 / max(img_w, 1))), 340, max_height))
+    fig.update_layout(
+        margin={"l": 0, "r": 0, "t": 8, "b": 0},
+        height=disp_h,
+        xaxis={"showgrid": False, "range": [0, img_w], "constrain": "domain", "visible": False},
+        yaxis={"showgrid": False, "range": [img_h, 0], "scaleanchor": "x", "scaleratio": 1, "visible": False},
+        dragmode=dragmode,
+        hovermode="closest",
+        clickmode="event+select",
+    )
+    return fig
+
+
+def _render_compact_summary_bar(state: DigitizationState, elapsed_s: float) -> str:
+    """Build a crisp, compact HTML badge bar so run metadata fits cleanly on any screen without truncation."""
+    cal = state.calibration
+    cal_txt = (
+        f"{cal.x_residual_px:.2f} / {cal.y_residual_px:.2f} px ({cal.y_scale})"
+        if cal is not None
+        else "Uncalibrated"
+    )
+    engine_txt = "Vector PDF" if state.source_kind == "vector_pdf" else "Offline Raster ML"
+    status_bg = "#FFF3CD" if state.needs_review else "#D1E7DD"
+    status_fg = "#664D03" if state.needs_review else "#0F5132"
+    status_lbl = "Needs Review" if state.needs_review else "QC Passed"
+    pills = [
+        ("Status", status_lbl, status_bg, status_fg),
+        ("Engine", engine_txt, "#EDF2F7", "#1B263B"),
+        ("Mode", f"{state.curve_type} (t₀={state.start_time:g})", "#EDF2F7", "#1B263B"),
+        ("Arms", str(len(state.extracted_arms)), "#EDF2F7", "#1B263B"),
+        ("Axis Calib", cal_txt, "#EDF2F7", "#1B263B"),
+        ("Time", f"{elapsed_s:.1f}s", "#EDF2F7", "#1B263B"),
+    ]
+    html_parts = [
+        "<div style='display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 12px 0;align-items:center;'>"
+    ]
+    for k, v, bg, fg in pills:
+        html_parts.append(
+            f"<span style='background:{bg};color:{fg};padding:4px 10px;border-radius:6px;"
+            f"font-size:13px;line-height:1.3;border:1px solid rgba(0,0,0,0.08);'>"
+            f"<strong style='opacity:0.75;font-weight:600;'>{k}:</strong> {v}</span>"
+        )
+    html_parts.append("</div>")
+    return "".join(html_parts)
+
+
 # ---------------------------------------------------------------------------
 # Streamlit UI Application
 # ---------------------------------------------------------------------------
@@ -231,21 +533,60 @@ def run_streamlit_app() -> None:
         initial_sidebar_state="expanded",
     )
 
+    # Initialize session keys cleanly
+    st.session_state.setdefault("uploader_nonce", 0)
+    st.session_state.setdefault("km_source_sig", None)
+    st.session_state.setdefault("km_pdf_page", 0)
+    st.session_state.setdefault("km_crop_frac", None)
+    st.session_state.setdefault("km_crop_nonce", 0)
+    st.session_state.setdefault("km_pending_action", None)
+    st.session_state.setdefault("km_seed_xy", None)
+    st.session_state.setdefault("km_seed_nonce", 0)
+    st.session_state.setdefault("km_seed_feedback", None)
+    st.session_state.setdefault("km_ref_arm_id", None)
+
+    def _clear_all_session(reset_uploader: bool = True) -> None:
+        for k in ("km_state", "km_elapsed", "km_opts", "km_seed_feedback"):
+            st.session_state.pop(k, None)
+        st.session_state["km_crop_frac"] = None
+        st.session_state["km_crop_nonce"] += 1
+        st.session_state["km_seed_xy"] = None
+        st.session_state["km_seed_nonce"] += 1
+        st.session_state["km_pdf_page"] = 0
+        st.session_state["km_pending_action"] = None
+        st.session_state["km_ref_arm_id"] = None
+        st.session_state["km_source_sig"] = None
+        if reset_uploader:
+            st.session_state["uploader_nonce"] += 1
+
     @st.cache_resource(show_spinner="Loading offline ONNX models...")
     def _load_pipeline(weights_dir_str: str) -> KMDigitizePipeline:
         return KMDigitizePipeline(weights_dir=Path(weights_dir_str))
 
-    # --- Header ---
-    st.title("KMDigitize")
-    st.caption(
-        "100% Offline Kaplan–Meier Digitization & Constrained IPD Reconstruction · "
-        "All neural inference, OCR, and statistical modelling run strictly locally on your machine."
-    )
+    is_busy = st.session_state.get("km_pending_action") is not None
 
-    # --- Sidebar: Weights, Source Input, Crop & Settings ---
+    # --- Header + Clear/New Figure action ---
+    hdr_l, hdr_r = st.columns([5.5, 1.5])
+    with hdr_l:
+        st.markdown("### KMDigitize")
+        st.caption(
+            "100% Offline Kaplan–Meier Digitization & Constrained IPD Reconstruction · "
+            "All neural inference, OCR, and statistical modelling run strictly locally on your machine."
+        )
+    with hdr_r:
+        if st.button(
+            "Clear / New Figure",
+            use_container_width=True,
+            disabled=is_busy,
+            help="Clear the current digitization, reset crop & uploader, and start fresh with a new figure.",
+        ):
+            _clear_all_session(reset_uploader=True)
+            st.rerun()
+
+    # --- Sidebar: Models, Input Source, Statistical Options, & Primary Action ---
     with st.sidebar:
         st.header("1. Local Models & Input")
-        weights_dir_str = st.text_input("ONNX Weights Directory", value="weights")
+        weights_dir_str = st.text_input("ONNX Weights Directory", value="weights", disabled=is_busy)
         wdir = Path(weights_dir_str)
         s1_ok = (wdir / "stage1_layout.onnx").exists()
         s3_ok = (wdir / "stage3_curves.onnx").exists()
@@ -256,50 +597,130 @@ def run_streamlit_app() -> None:
                 f"Missing ONNX weights in `{wdir}` — expected `stage1_layout.onnx` and `stage3_curves.onnx`."
             )
 
-        input_mode = st.radio("Figure Source", ["Upload Image / PDF", "Local Benchmark Example"], horizontal=True)
+        input_mode = st.radio(
+            "Figure Source",
+            ["Upload Image / PDF", "Local Benchmark Example"],
+            horizontal=True,
+            disabled=is_busy,
+        )
 
         source_bytes: Optional[bytes] = None
         source_name: Optional[str] = None
         source_local_path: Optional[Path] = None
+        source_sig: Optional[str] = None
         is_pdf = False
 
         if input_mode == "Upload Image / PDF":
             uploaded = st.file_uploader(
                 "Drop a KM figure (PNG, JPG, TIFF) or PDF",
                 type=["png", "jpg", "jpeg", "tif", "tiff", "pdf"],
+                key=f"km_uploader_{st.session_state['uploader_nonce']}",
+                disabled=is_busy,
             )
             if uploaded is not None:
                 source_bytes = uploaded.getvalue()
                 source_name = uploaded.name
                 is_pdf = source_name.lower().endswith(".pdf")
+                h_dig = hashlib.md5(source_bytes[:65536]).hexdigest()[:12]
+                source_sig = f"upload:{source_name}:{len(source_bytes)}:{h_dig}"
         else:
             avail_examples = {k: v for k, v in LOCAL_EXAMPLES.items() if Path(v).exists()}
             if avail_examples:
-                chosen = st.selectbox("Choose a local example", list(avail_examples.keys()))
+                chosen = st.selectbox(
+                    "Choose a local example",
+                    list(avail_examples.keys()),
+                    disabled=is_busy,
+                )
                 source_local_path = Path(avail_examples[chosen])
                 source_name = source_local_path.name
                 is_pdf = source_local_path.suffix.lower() == ".pdf"
+                source_sig = f"local:{source_local_path}"
             else:
                 st.info("No local benchmark images found under `benchmarks/`. Switch to Upload mode.")
 
-        page_index = 0
-        use_vector_fastpath = True
-        preview_img: Optional[Image.Image] = None
+        # Automatically clear stale digitization/crop when switching to a brand-new figure
+        if source_sig != st.session_state.get("km_source_sig"):
+            for k in ("km_state", "km_elapsed", "km_opts", "km_seed_feedback"):
+                st.session_state.pop(k, None)
+            st.session_state["km_crop_frac"] = None
+            st.session_state["km_crop_nonce"] += 1
+            st.session_state["km_seed_xy"] = None
+            st.session_state["km_seed_nonce"] += 1
+            st.session_state["km_pdf_page"] = 0
+            st.session_state["km_ref_arm_id"] = None
+            st.session_state["km_source_sig"] = source_sig
 
+        use_vector_fastpath = True
+        if is_pdf:
+            use_vector_fastpath = st.checkbox(
+                "Try exact Vector PDF extraction first (uncropped page)",
+                value=True,
+                disabled=is_busy,
+                help="Extracts exact vector coordinates directly when the PDF contains vector strokes; automatically falls back to offline raster ML on scanned PDFs or cropped regions.",
+            )
+
+        st.divider()
+        st.header("2. Statistical Options")
+        ct_choice = st.selectbox(
+            "Curve Type",
+            ["Auto-detect", "Survival S(t)", "Cumulative Incidence 1-S(t)"],
+            disabled=is_busy,
+            help="Leave on Auto-detect unless an unusual curve starts near the middle of the y-axis.",
+        )
+        ct_override = (
+            "survival"
+            if ct_choice == "Survival S(t)"
+            else ("cuminc" if ct_choice == "Cumulative Incidence 1-S(t)" else None)
+        )
+        landmark_str = st.text_input(
+            "Landmark times (optional, e.g. 12, 24)",
+            value="",
+            disabled=is_busy,
+            help=(
+                "Specific timepoints (in x-axis units, e.g. '12, 24' for 12- and 24-month survival) where you want "
+                "exact survival probabilities S(t) reported side-by-side across every arm so you can verify against "
+                "published landmark numbers. Leave blank to auto-pick 3 shared clean timepoints."
+            ),
+        )
+        compare_guyot = st.checkbox(
+            "Compare side-by-side with Guyot (2012)",
+            value=False,
+            disabled=is_busy,
+            help="Also run classic Guyot (2012) IPD reconstruction alongside KMDigitize's censoring-aware constrained solver for methodological comparison.",
+        )
+        run_ensemble = st.checkbox(
+            "Run PAVA admissible ensemble uncertainty",
+            value=False,
+            disabled=is_busy,
+            help=(
+                "Because exact censoring times between risk-table columns are not uniquely identifiable from a published "
+                "KM plot, this generates multiple plausible IPD datasets (jittering digitization uncertainty via unbiased "
+                "Pool Adjacent Violators isotonic projection, PAVA) and reports empirical 5th–95th percentile intervals "
+                "for Median S(t) and RMST."
+            ),
+        )
+        ens_samples = (
+            int(st.slider("Ensemble draws", 10, 100, 25, step=5, disabled=is_busy))
+            if run_ensemble
+            else 25
+        )
+
+        # Load current preview image (handles PDF pages cleanly)
+        n_pdf_pages = 1
+        raw_pdf_bytes: bytes = b""
+        preview_img: Optional[Image.Image] = None
         if is_pdf:
             try:
-                raw_pdf = source_bytes if source_bytes is not None else (source_local_path.read_bytes() if source_local_path else b"")
-                if raw_pdf:
-                    _, n_pages = load_pdf_preview(raw_pdf, 0, dpi=72)
-                    page_index = int(
-                        st.number_input("PDF Page (1-indexed)", min_value=1, max_value=max(1, n_pages), value=1, step=1)
-                    ) - 1
-                    preview_img, _ = load_pdf_preview(raw_pdf, page_index, dpi=150)
-                    use_vector_fastpath = st.checkbox(
-                        "Try exact Vector PDF extraction first (uncropped page)",
-                        value=True,
-                        help="Extracts exact vector coordinates directly when the PDF contains vector strokes; falls back to raster ML automatically on scanned PDFs.",
-                    )
+                raw_pdf_bytes = (
+                    source_bytes
+                    if source_bytes is not None
+                    else (source_local_path.read_bytes() if source_local_path else b"")
+                )
+                if raw_pdf_bytes:
+                    _, n_pdf_pages = load_pdf_preview(raw_pdf_bytes, 0, dpi=72)
+                    cur_p = int(np.clip(st.session_state["km_pdf_page"], 0, max(0, n_pdf_pages - 1)))
+                    st.session_state["km_pdf_page"] = cur_p
+                    preview_img, _ = load_pdf_preview(raw_pdf_bytes, cur_p, dpi=150)
             except Exception as exc:
                 st.error(f"Could not read PDF: {exc}")
         elif source_bytes is not None:
@@ -308,70 +729,88 @@ def run_streamlit_app() -> None:
             preview_img = Image.open(source_local_path).convert("RGB")
 
         st.divider()
-        st.header("2. Optional Panel Crop")
-        st.caption("For multi-panel figures (A/B/C) or full PDF pages, crop to a single KM panel + its risk table.")
-        c_left, c_right = st.slider("Horizontal crop (%)", 0, 100, (0, 100), step=1)
-        c_top, c_bot = st.slider("Vertical crop (%)", 0, 100, (0, 100), step=1)
-        is_cropped = (c_left > 0) or (c_right < 100) or (c_top > 0) or (c_bot < 100)
-        crop_box_frac = (
-            (c_left / 100.0, c_top / 100.0, c_right / 100.0, c_bot / 100.0)
-            if (is_cropped and c_right > c_left and c_bot > c_top)
-            else None
-        )
+        can_run = (preview_img is not None) and ((s1_ok and s3_ok) or (is_pdf and use_vector_fastpath))
+        is_digitizing = st.session_state.get("km_pending_action") == "digitize"
+        btn_label = "Digitizing figure..." if is_digitizing else "Digitize Figure"
+        if st.button(
+            btn_label,
+            type="primary",
+            use_container_width=True,
+            disabled=(not can_run) or is_busy,
+        ):
+            st.session_state["km_pending_action"] = "digitize"
+            st.rerun()
 
-        st.divider()
-        st.header("3. Statistical Options")
-        ct_choice = st.selectbox("Curve Type", ["Auto-detect", "Survival S(t)", "Cumulative Incidence 1-S(t)"])
-        ct_override = (
-            "survival"
-            if ct_choice == "Survival S(t)"
-            else ("cuminc" if ct_choice == "Cumulative Incidence 1-S(t)" else None)
-        )
-        landmark_str = st.text_input("Landmark times (optional, e.g. 12, 24)", value="")
-        compare_guyot = st.checkbox("Compare side-by-side with Guyot (2012)", value=False)
-        run_ensemble = st.checkbox("Run PAVA admissible ensemble uncertainty", value=False)
-        ens_samples = int(st.slider("Ensemble draws", 10, 100, 25, step=5)) if run_ensemble else 25
+        # Visible progress/spinner slot directly underneath the Digitize button!
+        sidebar_progress_slot = st.empty()
+        if is_digitizing:
+            sidebar_progress_slot.info("Running offline pipeline (typically 12–25s on CPU)...")
 
-        can_run = (preview_img is not None) and (s1_ok and s3_ok or (is_pdf and use_vector_fastpath))
-        run_clicked = st.button("Digitize Figure", type="primary", use_container_width=True, disabled=not can_run)
+    # --- Top-of-window PDF Page Navigator (right above the graph window!) ---
+    if is_pdf and preview_img is not None and n_pdf_pages > 1:
+        cur_p = int(st.session_state["km_pdf_page"])
+        nav1, nav2, nav3, nav4 = st.columns([1.2, 2.2, 1.4, 1.2])
+        with nav1:
+            if st.button("◀ Previous Page", use_container_width=True, disabled=(cur_p <= 0) or is_busy):
+                st.session_state["km_pdf_page"] = max(0, cur_p - 1)
+                st.session_state["km_crop_frac"] = None
+                st.session_state["km_crop_nonce"] += 1
+                st.session_state.pop("km_state", None)
+                st.rerun()
+        with nav2:
+            st.markdown(
+                f"<div style='text-align:center;padding-top:6px;font-weight:600;'>"
+                f"PDF Page {cur_p + 1} of {n_pdf_pages}</div>",
+                unsafe_allow_html=True,
+            )
+        with nav3:
+            jump_p = int(
+                st.number_input(
+                    "Jump to page",
+                    min_value=1,
+                    max_value=n_pdf_pages,
+                    value=cur_p + 1,
+                    step=1,
+                    label_visibility="collapsed",
+                    disabled=is_busy,
+                )
+            ) - 1
+            if jump_p != cur_p:
+                st.session_state["km_pdf_page"] = jump_p
+                st.session_state["km_crop_frac"] = None
+                st.session_state["km_crop_nonce"] += 1
+                st.session_state.pop("km_state", None)
+                st.rerun()
+        with nav4:
+            if st.button("Next Page ▶", use_container_width=True, disabled=(cur_p >= n_pdf_pages - 1) or is_busy):
+                st.session_state["km_pdf_page"] = min(n_pdf_pages - 1, cur_p + 1)
+                st.session_state["km_crop_frac"] = None
+                st.session_state["km_crop_nonce"] += 1
+                st.session_state.pop("km_state", None)
+                st.rerun()
 
-    # --- Pre-run preview when no state exists yet or user adjusts crop ---
-    if preview_img is not None and ("km_state" not in st.session_state or is_cropped):
-        with st.expander("Input & Crop Preview", expanded=("km_state" not in st.session_state)):
-            prev_disp = render_crop_preview(preview_img, crop_box_frac or (0.0, 0.0, 1.0, 1.0))
-            st.image(prev_disp, caption=f"{source_name or 'Uploaded figure'} ({preview_img.width}×{preview_img.height} px)", use_container_width=True)
-
-    # --- Execute end-to-end digitization ---
-    if run_clicked and preview_img is not None:
+    # --- Execute pending digitization with live progress bar (button is already greyed out!) ---
+    if st.session_state.get("km_pending_action") == "digitize" and preview_img is not None:
+        crop_box_frac = st.session_state.get("km_crop_frac")
+        page_index = int(st.session_state.get("km_pdf_page", 0))
         try:
             lms = parse_landmark_text(landmark_str)
         except ValueError:
+            st.session_state["km_pending_action"] = None
             st.error("Landmark times must be comma-separated numbers (e.g. `12, 24`).")
             st.stop()
 
-        pipe = _load_pipeline(weights_dir_str)
-        t0 = time.perf_counter()
-        with st.spinner("Running 100% offline digitization (Layout → OCR/Calibration → Curve Tracing → IPD)..."):
-            if source_local_path is not None:
-                state = pipe.digitize(
-                    source_local_path,
-                    page_index=page_index,
-                    crop_box_frac=crop_box_frac,
-                    use_vector_fastpath=use_vector_fastpath,
-                    compare_guyot=compare_guyot,
-                    run_ensemble=run_ensemble,
-                    ensemble_samples=ens_samples,
-                    landmark_times=lms,
-                    curve_type_override=ct_override,
-                )
-            else:
-                suffix = Path(source_name or "figure.png").suffix or ".png"
-                with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
-                    tf.write(source_bytes or b"")
-                    tmp_path = Path(tf.name)
-                try:
+        prog_bar = sidebar_progress_slot.progress(10, text="Loading offline ONNX models...")
+        with st.status("Digitizing figure 100% offline...", expanded=True) as status_box:
+            st.write("Loading Stage 1 layout & Stage 3 curve ONNX models...")
+            pipe = _load_pipeline(weights_dir_str)
+            prog_bar.progress(30, text="Running Stage 1–4 offline digitization...")
+            st.write("Running Layout detection → Offline OCR & axis calibration → Curve tracing → Constrained IPD...")
+            t0 = time.perf_counter()
+            try:
+                if source_local_path is not None:
                     state = pipe.digitize(
-                        tmp_path,
+                        source_local_path,
                         page_index=page_index,
                         crop_box_frac=crop_box_frac,
                         use_vector_fastpath=use_vector_fastpath,
@@ -381,11 +820,37 @@ def run_streamlit_app() -> None:
                         landmark_times=lms,
                         curve_type_override=ct_override,
                     )
-                    state.source_path = Path(source_name or "uploaded_figure")
-                finally:
-                    tmp_path.unlink(missing_ok=True)
+                else:
+                    suffix = Path(source_name or "figure.png").suffix or ".png"
+                    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tf:
+                        tf.write(source_bytes or b"")
+                        tmp_path = Path(tf.name)
+                    try:
+                        state = pipe.digitize(
+                            tmp_path,
+                            page_index=page_index,
+                            crop_box_frac=crop_box_frac,
+                            use_vector_fastpath=use_vector_fastpath,
+                            compare_guyot=compare_guyot,
+                            run_ensemble=run_ensemble,
+                            ensemble_samples=ens_samples,
+                            landmark_times=lms,
+                            curve_type_override=ct_override,
+                        )
+                        state.source_path = Path(source_name or "uploaded_figure")
+                    finally:
+                        tmp_path.unlink(missing_ok=True)
+            except Exception as exc:
+                st.session_state["km_pending_action"] = None
+                prog_bar.empty()
+                status_box.update(label=f"Digitization failed: {exc}", state="error")
+                st.error(f"Digitization error: {exc}")
+                st.stop()
 
-        elapsed = time.perf_counter() - t0
+            elapsed = time.perf_counter() - t0
+            prog_bar.progress(100, text=f"Done in {elapsed:.1f}s!")
+            status_box.update(label=f"Digitization complete ({elapsed:.1f}s)", state="complete")
+
         st.session_state["km_state"] = state
         st.session_state["km_elapsed"] = elapsed
         st.session_state["km_opts"] = {
@@ -396,38 +861,161 @@ def run_streamlit_app() -> None:
             "weights_dir": weights_dir_str,
         }
         st.session_state["km_seed_xy"] = None
+        st.session_state["km_seed_feedback"] = None
+        st.session_state["km_ref_arm_id"] = (
+            state.pairwise_comparisons[0].ref_arm_id if state.pairwise_comparisons else None
+        )
+        st.session_state["km_pending_action"] = None
+        st.rerun()
+
+    # --- Pre-digitization Interactive Click-and-Drag Crop & Magnified Preview ---
+    if preview_img is not None:
+        has_state = "km_state" in st.session_state
+        crop_frac = st.session_state.get("km_crop_frac")
+        crop_label = (
+            "Input Figure & Crop — Captured Region Active"
+            if crop_frac is not None
+            else "Input Figure & Interactive Click-and-Drag Crop"
+        )
+        with st.expander(crop_label, expanded=not has_state):
+            if crop_frac is not None:
+                # Show the captured crop MAGNIFIED to full viewer width (same scale as a normal JPEG!)
+                cropped_im = crop_pil_by_frac(preview_img, crop_frac)
+                cc1, cc2 = st.columns([4.5, 1.5])
+                cc1.caption(
+                    f"Captured crop: **{cropped_im.width}×{cropped_im.height} px** "
+                    f"(X: {crop_frac[0]*100:.0f}%–{crop_frac[2]*100:.0f}%, "
+                    f"Y: {crop_frac[1]*100:.0f}%–{crop_frac[3]*100:.0f}%). "
+                    "Click **Digitize Figure** in the sidebar to run on this magnified crop."
+                )
+                if cc2.button("Reset / Re-crop", use_container_width=True, disabled=is_busy):
+                    st.session_state["km_crop_frac"] = None
+                    st.session_state["km_crop_nonce"] += 1
+                    st.session_state.pop("km_state", None)
+                    st.rerun()
+                st.image(cropped_im, use_container_width=True)
+            else:
+                st.caption(
+                    "**Optional crop:** Click and drag a rectangle directly over the figure below to capture a single "
+                    "KM panel (including its y-axis labels, x-axis ticks, and risk table), or click **Digitize Figure** "
+                    "immediately to run on the whole image."
+                )
+                try:
+                    crop_fig = _make_clickable_plotly_image(
+                        preview_img,
+                        dragmode="select",
+                        grid_nx=36,
+                        grid_ny=26,
+                        max_height=560,
+                    )
+                    crop_ev = st.plotly_chart(
+                        crop_fig,
+                        use_container_width=True,
+                        on_select="rerun",
+                        selection_mode="box",
+                        key=f"crop_selector_{st.session_state['km_crop_nonce']}",
+                        config={"displayModeBar": True, "modeBarButtonsToRemove": ["lasso2d", "autoScale2d"]},
+                    )
+                    new_crop = extract_box_crop_from_plotly_event(crop_ev, preview_img.width, preview_img.height)
+                    if new_crop is not None:
+                        st.session_state["km_crop_frac"] = new_crop
+                        st.session_state["km_crop_nonce"] += 1
+                        st.session_state.pop("km_state", None)
+                        st.rerun()
+                except Exception:
+                    st.image(preview_img, caption=f"{source_name or 'Figure'} ({preview_img.width}×{preview_img.height} px)", use_container_width=True)
+
+            # Optional numeric fine-tune fallback tucked cleanly out of the way
+            with st.expander("Manual numeric crop fine-tuning (optional)", expanded=False):
+                cur_f = crop_frac or (0.0, 0.0, 1.0, 1.0)
+                mc1, mc2, mc3, mc4, mc5 = st.columns([1, 1, 1, 1, 1.2])
+                nl = mc1.number_input("Left %", 0, 95, int(round(cur_f[0] * 100)), step=1)
+                nr = mc2.number_input("Right %", 5, 100, int(round(cur_f[2] * 100)), step=1)
+                nt = mc3.number_input("Top %", 0, 95, int(round(cur_f[1] * 100)), step=1)
+                nb = mc4.number_input("Bottom %", 5, 100, int(round(cur_f[3] * 100)), step=1)
+                mc5.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+                if mc5.button("Apply Box", use_container_width=True, disabled=is_busy):
+                    if nr > nl and nb > nt:
+                        if nl == 0 and nr == 100 and nt == 0 and nb == 100:
+                            st.session_state["km_crop_frac"] = None
+                        else:
+                            st.session_state["km_crop_frac"] = (nl / 100.0, nt / 100.0, nr / 100.0, nb / 100.0)
+                        st.session_state["km_crop_nonce"] += 1
+                        st.session_state.pop("km_state", None)
+                        st.rerun()
 
     # --- Active Review Workspace ---
     if "km_state" not in st.session_state:
-        st.info("Upload a Kaplan–Meier figure or pick a local NICE/NEJM example in the sidebar, then click **Digitize Figure**.")
+        if preview_img is None:
+            st.info("Upload a Kaplan–Meier figure or pick a local NICE/NEJM example in the sidebar, then click **Digitize Figure**.")
         return
 
     state: DigitizationState = st.session_state["km_state"]
     opts: dict[str, Any] = st.session_state.get("km_opts", {})
     pipe = _load_pipeline(opts.get("weights_dir", weights_dir_str))
-
-    # Top metrics strip
     cal = state.calibration
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Engine", "Vector PDF" if state.source_kind == "vector_pdf" else "Offline Raster ML")
-    c2.metric("Mode / Start", f"{state.curve_type} (t₀={state.start_time:g})")
-    c3.metric("Traced Arms", str(len(state.extracted_arms)))
-    c4.metric(
-        "Calibration Residual",
-        f"{cal.x_residual_px:.2f} / {cal.y_residual_px:.2f} px" if cal else "Uncalibrated",
+
+    # Compact, readable run-characteristics badge bar (zero clipping!)
+    st.markdown(
+        _render_compact_summary_bar(state, float(st.session_state.get("km_elapsed", 0.0))),
+        unsafe_allow_html=True,
     )
-    c5.metric("Last Run", f"{st.session_state.get('km_elapsed', 0.0):.1f}s")
 
     if state.needs_review or state.warnings:
         with st.expander(f"Review Notices ({len(state.warnings)})", expanded=state.needs_review):
             for w in state.warnings:
                 st.warning(w)
-    else:
-        st.success("All automated QC checks passed.")
 
-    # Always-visible closed-loop QC overlay
+    # Always-visible closed-loop QC overlay with clear legend explanation
     qc_img = render_qc_overlay(state)
-    st.image(qc_img, caption="Closed-Loop QC Overlay (colored solid = digitized curve, black dashed = refitted KM from reconstructed IPD)", use_container_width=True)
+    st.image(qc_img, use_container_width=True)
+    st.caption(
+        "**How to read this QC plot:** Coloured **solid lines** (+ marks) are the digitized KM curves and censoring ticks. "
+        "Colour-matched **dashed / dash-dot lines** (*IPD refit*) re-plot a standard Kaplan–Meier curve fitted directly to "
+        "the reconstructed `ipd.csv` — closer overlap (lower MAE) confirms `ipd.csv` faithfully reproduces the figure."
+    )
+
+    # Execute pending single-click seed trace right here so the button shows greyed-out + progress!
+    if st.session_state.get("km_pending_action") == "seed_trace":
+        pending_xy = st.session_state.get("km_pending_seed_xy")
+        if pending_xy is not None:
+            prev_n_arms = len(state.extracted_arms)
+            with st.status(
+                f"Tracing missed curve through seed ({pending_xy[0]:.0f} px, {pending_xy[1]:.0f} px)...",
+                expanded=True,
+            ) as sbox:
+                t_ed = time.perf_counter()
+                pipe.recompute_from_edits(
+                    state,
+                    add_seed_click_px=(float(pending_xy[0]), float(pending_xy[1])),
+                    ref_arm_id=st.session_state.get("km_ref_arm_id"),
+                    compare_guyot=bool(opts.get("compare_guyot", False)),
+                    run_ensemble=bool(opts.get("run_ensemble", False)),
+                    ensemble_samples=int(opts.get("ensemble_samples", 25)),
+                    landmark_times=opts.get("landmark_times"),
+                )
+                dt_seed = time.perf_counter() - t_ed
+                st.session_state["km_elapsed"] = dt_seed
+                if len(state.extracted_arms) > prev_n_arms:
+                    new_arm = state.extracted_arms[-1]
+                    if len(new_arm.steps_px) >= 2:
+                        st.session_state["km_seed_feedback"] = (
+                            "success",
+                            f"Added **{new_arm.label}** ({len(new_arm.steps_px)} step vertices, "
+                            f"t = {float(np.min(new_arm.times)):.1f}–{float(np.max(new_arm.times)):.1f}) in {dt_seed:.1f}s.",
+                        )
+                    else:
+                        # Remove empty trace so it doesn't clutter the arm list
+                        state.extracted_arms.pop()
+                        st.session_state["km_seed_feedback"] = (
+                            "warning",
+                            f"No curve pixels were traced at ({pending_xy[0]:.0f}, {pending_xy[1]:.0f}) px — "
+                            "try clicking directly on a clean, unoccluded segment of the missed curve.",
+                        )
+                sbox.update(label=f"Seed trace finished ({dt_seed:.1f}s)", state="complete")
+        st.session_state["km_pending_action"] = None
+        st.session_state["km_pending_seed_xy"] = None
+        st.rerun()
 
     # Five staged interactive tabs
     tab_arms, tab_rt, tab_axes, tab_seed, tab_results = st.tabs(
@@ -469,7 +1057,7 @@ def run_streamlit_app() -> None:
                 cur_row = m.risk_row_idx if m is not None else None
                 color_hex = OVERLAY_PALETTE[idx % len(OVERLAY_PALETTE)]
 
-                col_keep, col_chip, col_lbl, col_row, col_n = st.columns([0.6, 0.5, 2.2, 2.5, 1.2])
+                col_keep, col_chip, col_lbl, col_row, col_n = st.columns([0.6, 0.45, 2.2, 2.5, 1.25])
                 keep_arm = col_keep.checkbox("Keep", value=True, key=f"keep_arm_{arm.arm_id}")
                 col_chip.markdown(
                     f"<div style='width:22px;height:22px;border-radius:4px;background:{color_hex};margin-top:28px;border:1px solid #333;'></div>",
@@ -514,19 +1102,26 @@ def run_streamlit_app() -> None:
                 for a in state.extracted_arms
                 if a.arm_id not in drop_ids
             ]
+            ref_ids = [c[0] for c in ref_choices]
             ref_lbls = [c[1] for c in ref_choices]
-            ref_sel = st.selectbox("Reference Arm for Cox Hazard Ratios", options=ref_lbls, index=0)
-            ref_arm_id_val = ref_choices[ref_lbls.index(ref_sel)][0]
+            saved_ref = st.session_state.get("km_ref_arm_id")
+            default_ref_idx = ref_ids.index(saved_ref) if saved_ref in ref_ids else 0
+            ref_sel = st.selectbox(
+                "Reference Arm for Cox Hazard Ratios (denominator; HR < 1 favors Comparator)",
+                options=ref_lbls,
+                index=default_ref_idx,
+            )
+            ref_arm_id_val = ref_ids[ref_lbls.index(ref_sel)]
             ref_arm_id_arg = None if ref_arm_id_val < 0 else ref_arm_id_val
 
             apply_arms = st.form_submit_button("Apply Arm & Label Edits (<1s)", type="primary")
 
         if apply_arms:
             t_ed = time.perf_counter()
-            # Clear overrides that were set back to 0
             for aid in list(state.n_init_overrides.keys()):
                 if aid not in new_n_overrides:
                     state.n_init_overrides.pop(aid, None)
+            st.session_state["km_ref_arm_id"] = ref_arm_id_arg
             pipe.recompute_from_edits(
                 state,
                 arm_labels=new_labels,
@@ -567,7 +1162,7 @@ def run_streamlit_app() -> None:
             use_container_width=True,
             key="rt_data_editor",
         )
-        if st.button("Apply Risk Table & Mode Edits (<1s)", type="primary"):
+        if st.button("Apply Risk Table & Mode Edits (<1s)", type="primary", disabled=is_busy):
             try:
                 parsed_tps = parse_landmark_text(tp_str) or rt_tps
             except ValueError:
@@ -580,6 +1175,7 @@ def run_streamlit_app() -> None:
                 risk_table=new_rt,
                 curve_type=edit_ct,  # type: ignore[arg-type]
                 start_time=float(edit_start),
+                ref_arm_id=st.session_state.get("km_ref_arm_id"),
                 compare_guyot=bool(opts.get("compare_guyot", False)),
                 run_ensemble=bool(opts.get("run_ensemble", False)),
                 ensemble_samples=int(opts.get("ensemble_samples", 25)),
@@ -589,16 +1185,25 @@ def run_streamlit_app() -> None:
             st.rerun()
 
     # ------------------------------------------------------------------
-    # TAB 3: Axis Calibration Editor
+    # TAB 3: Visual Axis Calibration Check & Editor
     # ------------------------------------------------------------------
     with tab_axes:
-        st.subheader("Inspect & Edit Axis Tick Calibration")
+        st.subheader("Visual Axis Calibration Check & Editor")
+        st.markdown(
+            "1. **Check the dots below:** Orange dots should sit squarely on the **X-axis tick marks** and green dots on the **Y-axis tick marks**, matching the printed numbers.\n"
+            "2. **Fix an OCR misread:** Change the **`value`** cell in the table (leave **`px`** unchanged).\n"
+            "3. **Add or remove a tick:** Delete a bad row, or add a missing tick using pixel coordinates read from the image's pixel rulers, then click **Recalibrate Axes & Recompute**."
+        )
+        cal_vis = render_calibration_overlay(state)
+        st.image(cal_vis, use_container_width=True)
+
         if cal is not None:
             st.caption(
                 f"Detected y-scale: **{cal.y_scale}** · "
                 f"X inliers: **{cal.x_inliers}** (mean residual **{cal.x_residual_px:.2f} px**) · "
                 f"Y inliers: **{cal.y_inliers}** (mean residual **{cal.y_residual_px:.2f} px**)"
             )
+
         col_ax1, col_ax2 = st.columns(2)
         with col_ax1:
             st.markdown("**X-Axis Ticks (Time)**")
@@ -616,7 +1221,7 @@ def run_streamlit_app() -> None:
                 use_container_width=True,
                 key="y_ticks_editor",
             )
-        if st.button("Recalibrate Axes & Recompute (<1s)", type="primary"):
+        if st.button("Recalibrate Axes & Recompute (<1s)", type="primary", disabled=is_busy):
             new_x = dataframe_to_ticks(x_df)
             new_y = dataframe_to_ticks(y_df)
             if len(new_x) < 2 or len(new_y) < 2:
@@ -627,6 +1232,7 @@ def run_streamlit_app() -> None:
                     state,
                     x_ticks_obs=new_x,
                     y_ticks_obs=new_y,
+                    ref_arm_id=st.session_state.get("km_ref_arm_id"),
                     compare_guyot=bool(opts.get("compare_guyot", False)),
                     run_ensemble=bool(opts.get("run_ensemble", False)),
                     ensemble_samples=int(opts.get("ensemble_samples", 25)),
@@ -641,87 +1247,103 @@ def run_streamlit_app() -> None:
     with tab_seed:
         st.subheader("Add a Missed Curve via Single-Click Seed")
         st.caption(
-            "Click anywhere along a missed curve (or enter its pixel coordinates) and run a single Stage 3 "
-            "Pass-2 trace (~3–5 s) without re-running Stage 1 or OCR."
+            "1. **Click directly on any clean segment of the missed curve** on the plot below (already-traced curves are shown "
+            "in colour so you can see what's missing). The red crosshair will snap to your click.\n"
+            "2. Click **Trace Curve at Seed Point** — runs a single Stage 3 Pass-2 trace (~3–5 s) without re-running Stage 1 or OCR."
         )
+
+        fb = st.session_state.get("km_seed_feedback")
+        if fb:
+            if fb[0] == "success":
+                st.success(fb[1])
+            else:
+                st.warning(fb[1])
+
         img_w, img_h = state.image.size
-        default_sx = float(state.layout.plot_panel.x1 + 0.55 * state.layout.plot_panel.width) if state.layout else img_w * 0.5
-        default_sy = float(state.layout.plot_panel.y1 + 0.50 * state.layout.plot_panel.height) if state.layout else img_h * 0.5
+        panel = state.layout.plot_panel if state.layout is not None else None
+        default_sx = float(panel.x1 + 0.55 * panel.width) if panel else img_w * 0.5
+        default_sy = float(panel.y1 + 0.50 * panel.height) if panel else img_h * 0.5
 
         saved_seed = st.session_state.get("km_seed_xy")
         cur_sx = float(saved_seed[0]) if saved_seed else default_sx
         cur_sy = float(saved_seed[1]) if saved_seed else default_sy
 
-        # Interactive Plotly click-picker (100% offline JS bundled in Plotly/Streamlit)
+        # Show the original image with already-traced curves lightly drawn (using same pixel coords as state.image!)
+        seed_base = state.image.convert("RGB").copy()
+        draw_s = ImageDraw.Draw(seed_base)
+        for idx, arm in enumerate(state.extracted_arms):
+            if len(arm.steps_px) >= 2:
+                hex_c = OVERLAY_PALETTE[idx % len(OVERLAY_PALETTE)].lstrip("#")
+                rgb_c = (int(hex_c[0:2], 16), int(hex_c[2:4], 16), int(hex_c[4:6], 16))
+                # Draw step polyline in exact pixel space
+                poly: list[tuple[float, float]] = []
+                for j in range(len(arm.steps_px)):
+                    x_j, y_j = arm.steps_px[j]
+                    if j > 0:
+                        poly.append((x_j, arm.steps_px[j - 1][1]))
+                    poly.append((x_j, y_j))
+                draw_s.line(poly, fill=rgb_c, width=2)
+
         try:
-            import plotly.graph_objects as go
-
-            fig_p = go.Figure()
-            fig_p.add_trace(go.Image(z=np.asarray(state.image.convert("RGB"))))
-            # Invisible clickable grid over plot panel so single click reports exact (x, y) pixel
-            gx = np.linspace(
-                state.layout.plot_panel.x1 if state.layout else 0.0,
-                state.layout.plot_panel.x2 if state.layout else float(img_w),
-                36,
+            x_b = (panel.x1, panel.x2) if panel is not None else (0.0, float(img_w))
+            y_b = (panel.y1, panel.y2) if panel is not None else (0.0, float(img_h))
+            fig_p = _make_clickable_plotly_image(
+                seed_base,
+                dragmode="pan",
+                grid_nx=42,
+                grid_ny=23,  # 966 points (< 1,000 -> crisp SVG click response!)
+                x_bounds=x_b,
+                y_bounds=y_b,
+                marker_xy=(cur_sx, cur_sy),
+                max_height=560,
             )
-            gy = np.linspace(
-                state.layout.plot_panel.y1 if state.layout else 0.0,
-                state.layout.plot_panel.y2 if state.layout else float(img_h),
-                24,
+            ev = st.plotly_chart(
+                fig_p,
+                use_container_width=True,
+                on_select="rerun",
+                selection_mode=("points", "box"),
+                key=f"seed_picker_{st.session_state['km_seed_nonce']}",
+                config={"displayModeBar": True, "modeBarButtonsToRemove": ["lasso2d", "autoScale2d"]},
             )
-            gxx, gyy = np.meshgrid(gx, gy)
-            fig_p.add_trace(
-                go.Scatter(
-                    x=gxx.ravel(),
-                    y=gyy.ravel(),
-                    mode="markers",
-                    marker={"size": 10, "opacity": 0.0},
-                    hovertemplate="x=%{x:.0f} px, y=%{y:.0f} px<extra></extra>",
-                    showlegend=False,
-                )
-            )
-            fig_p.add_trace(
-                go.Scatter(
-                    x=[cur_sx],
-                    y=[cur_sy],
-                    mode="markers",
-                    marker={"symbol": "cross-thin-open", "size": 18, "color": "#E63946", "line": {"width": 3}},
-                    name="Selected seed",
-                )
-            )
-            fig_p.update_layout(
-                margin={"l": 0, "r": 0, "t": 10, "b": 0},
-                height=min(560, max(360, int(img_h * 0.65))),
-                xaxis={"showgrid": False, "range": [0, img_w]},
-                yaxis={"showgrid": False, "range": [img_h, 0], "scaleanchor": "x"},
-                dragmode="select",
-            )
-            ev = st.plotly_chart(fig_p, use_container_width=True, on_select="rerun", selection_mode="points", key="seed_picker")
-            if ev and getattr(ev, "selection", None) and ev.selection.get("points"):
-                pt = ev.selection["points"][0]
-                cur_sx = float(pt["x"])
-                cur_sy = float(pt["y"])
-                st.session_state["km_seed_xy"] = (cur_sx, cur_sy)
+            clicked_xy = extract_seed_xy_from_plotly_event(ev)
+            if clicked_xy is not None:
+                if saved_seed is None or abs(clicked_xy[0] - cur_sx) > 0.5 or abs(clicked_xy[1] - cur_sy) > 0.5:
+                    st.session_state["km_seed_xy"] = clicked_xy
+                    st.session_state["km_seed_nonce"] += 1
+                    st.rerun()
         except Exception:
-            st.image(render_seed_crosshair_preview(state.image, cur_sx, cur_sy), use_container_width=True)
+            st.image(render_seed_crosshair_preview(seed_base, cur_sx, cur_sy), use_container_width=True)
 
-        sc1, sc2, sc3 = st.columns([1.2, 1.2, 1.6])
-        in_sx = sc1.number_input("Seed X (px)", min_value=0.0, max_value=float(img_w), value=cur_sx, step=2.0)
-        in_sy = sc2.number_input("Seed Y (px)", min_value=0.0, max_value=float(img_h), value=cur_sy, step=2.0)
+        sc1, sc2, sc3 = st.columns([1.2, 1.2, 1.8])
+        # Key includes seed_nonce so clicking the chart immediately updates the displayed pixel numbers!
+        in_sx = sc1.number_input(
+            "Seed X (px)",
+            min_value=0.0,
+            max_value=float(img_w),
+            value=round(cur_sx, 1),
+            step=2.0,
+            key=f"seed_x_num_{st.session_state['km_seed_nonce']}",
+            disabled=is_busy,
+        )
+        in_sy = sc2.number_input(
+            "Seed Y (px)",
+            min_value=0.0,
+            max_value=float(img_h),
+            value=round(cur_sy, 1),
+            step=2.0,
+            key=f"seed_y_num_{st.session_state['km_seed_nonce']}",
+            disabled=is_busy,
+        )
         sc3.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-        if sc3.button("Trace Curve at Seed Point", type="primary", use_container_width=True):
-            t_ed = time.perf_counter()
-            with st.spinner("Running single Pass-2 curve trace..."):
-                pipe.recompute_from_edits(
-                    state,
-                    add_seed_click_px=(float(in_sx), float(in_sy)),
-                    compare_guyot=bool(opts.get("compare_guyot", False)),
-                    run_ensemble=bool(opts.get("run_ensemble", False)),
-                    ensemble_samples=int(opts.get("ensemble_samples", 25)),
-                    landmark_times=opts.get("landmark_times"),
-                )
-            st.session_state["km_elapsed"] = time.perf_counter() - t_ed
+        is_seeding = st.session_state.get("km_pending_action") == "seed_trace"
+        seed_btn_lbl = "Tracing curve..." if is_seeding else "Trace Curve at Seed Point"
+        if sc3.button(seed_btn_lbl, type="primary", use_container_width=True, disabled=is_busy):
+            st.session_state["km_seed_xy"] = (float(in_sx), float(in_sy))
+            st.session_state["km_pending_seed_xy"] = (float(in_sx), float(in_sy))
+            st.session_state["km_pending_action"] = "seed_trace"
             st.rerun()
+        if is_seeding:
+            st.info("Running single Stage 3 Pass-2 trace...")
 
     # ------------------------------------------------------------------
     # TAB 5: Results, Statistical Summaries & Offline Downloads
@@ -730,12 +1352,12 @@ def run_streamlit_app() -> None:
         st.subheader("Digitized Curve & Reconstructed IPD Summaries")
 
         if state.direct_curve_summaries:
-            st.markdown("**Direct Digitized Curve Summaries** *(computed straight from step curves, no N required)*")
+            st.markdown("**Direct Digitized Curve Summaries** *(computed directly from step curves across shared timepoints; no N required)*")
             dir_rows = []
             for ds in state.direct_curve_summaries:
                 row: dict[str, Any] = {
                     "Arm": ds.arm_label,
-                    "Median": "NR" if ds.median is None else round(ds.median, 2),
+                    "Median S(t)": "NR" if ds.median is None else round(ds.median, 2),
                     f"RMST (τ={ds.rmst_tau:.1f})": round(ds.rmst, 2),
                 }
                 for lt, lv in sorted(ds.landmarks.items()):
@@ -758,7 +1380,7 @@ def run_streamlit_app() -> None:
                         "N": s.n,
                         "Events": s.events,
                         "Censored": s.censored,
-                        "Median (95% CI)": f"{med_str} ({ci_lo}–{ci_hi})",
+                        "Median S(t) (95% CI)": f"{med_str} ({ci_lo}–{ci_hi})",
                         f"RMST (τ={s.rmst_tau:.1f})": round(s.rmst, 2),
                         "IPD Refit MAE": round(km_mae, 4),
                         "Risk-Table MAE": "—" if rt_mae is None else round(rt_mae, 2),
@@ -772,20 +1394,17 @@ def run_streamlit_app() -> None:
             )
 
         if state.pairwise_comparisons:
-            st.markdown("**Pairwise Hazard Ratios & Log-Rank Tests (Reconstructed IPD)**")
-            pw_rows = []
-            for c in state.pairwise_comparisons:
-                pw_rows.append(
-                    {
-                        "Reference": c.ref_arm_label,
-                        "Comparator": c.comp_arm_label,
-                        "Cox HR": "Not converged (separation)" if not c.cox_converged else f"{c.hazard_ratio:.2f}",
-                        "95% CI": "—" if not c.cox_converged else f"{c.hr_ci_lower:.2f}–{c.hr_ci_upper:.2f}",
-                        "Cox p": "—" if not c.cox_converged else f"{c.cox_p_value:.4g}",
-                        "Log-rank χ²": round(c.logrank_chi2, 2),
-                        "Log-rank p": f"{c.logrank_p_value:.4g}",
-                    }
-                )
+            pw_h1, pw_h2 = st.columns([3.8, 1.5])
+            pw_h1.markdown("**Pairwise Hazard Ratios & Log-Rank Tests (Reconstructed IPD)**")
+            invert_hr = pw_h2.checkbox(
+                "Invert HR (flip ratio & 95% CI)",
+                value=False,
+                help="Flip HR → 1/HR and 95% CI → [1/upper, 1/lower], swapping which arm is in the numerator vs reference denominator.",
+            )
+            st.caption(
+                "HR = hazard(first-named arm) / hazard(Reference Arm): **HR < 1.0** means lower hazard (better survival / lower incidence) in the first-named arm."
+            )
+            pw_rows = [format_pairwise_row(c, invert=invert_hr) for c in state.pairwise_comparisons]
             st.dataframe(pd.DataFrame(pw_rows), use_container_width=True, hide_index=True)
 
         if state.arm_results_guyot:
@@ -806,7 +1425,7 @@ def run_streamlit_app() -> None:
         if state.ensemble_results:
             st.markdown("**PAVA Admissible Ensemble Uncertainty (5th / 50th / 95th Percentiles)**")
             e_rows = []
-            for aid, ens in state.ensemble_results.items():
+            for _aid, ens in state.ensemble_results.items():
                 lbl = ens.point_estimate.arm_label
                 m50 = "NR" if ens.median_p50 is None else f"{ens.median_p50:.2f}"
                 m05 = "NR" if ens.median_p05 is None else f"{ens.median_p05:.2f}"
@@ -814,7 +1433,7 @@ def run_streamlit_app() -> None:
                 e_rows.append(
                     {
                         "Arm": lbl,
-                        "Median p50 [p05–p95]": f"{m50} [{m05}–{m95}]",
+                        "Median S(t) p50 [p05–p95]": f"{m50} [{m05}–{m95}]",
                         "RMST p50 [p05–p95]": f"{ens.rmst_p50:.2f} [{ens.rmst_p05:.2f}–{ens.rmst_p95:.2f}]",
                         "Exact RT Match": ens.exact_risk_table_match,
                     }

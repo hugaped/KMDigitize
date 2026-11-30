@@ -591,6 +591,46 @@ def match_arms_to_risk_table(
     return results
 
 
+def _choose_shared_default_landmarks(
+    start_time: float,
+    shared_tau: float,
+    risk_timepoints: Optional[list[float]] = None,
+) -> list[float]:
+    """Choose 3 clean, identical landmark timepoints shared across all arms when the user leaves landmarks blank."""
+    span = float(shared_tau) - float(start_time)
+    if span <= 1e-6:
+        return [round(float(start_time), 2)]
+
+    # Prefer actual interior risk-table timepoints (clean, publication-relevant ticks like 12, 24, 36!)
+    if risk_timepoints:
+        interior = sorted({float(t) for t in risk_timepoints if start_time + 1e-6 < float(t) <= shared_tau + 1e-6})
+        if len(interior) >= 3:
+            idxs = [
+                int(round(len(interior) * 0.25)),
+                int(round(len(interior) * 0.50)),
+                int(round(len(interior) * 0.75)),
+            ]
+            chosen = sorted({interior[min(max(i, 0), len(interior) - 1)] for i in idxs})
+            if chosen:
+                return chosen
+        elif interior:
+            return interior
+
+    # Otherwise snap 25% / 50% / 75% of the shared horizon to a clean human-friendly step size
+    raw_step = span / 4.0
+    mag = 10.0 ** np.floor(np.log10(max(raw_step, 1e-6)))
+    nice_step = min((1.0, 2.0, 2.5, 5.0, 6.0, 10.0), key=lambda m: abs(m * mag - raw_step)) * mag
+    if nice_step <= 0:
+        return [round(start_time + span * f, 2) for f in (0.25, 0.5, 0.75)]
+    cands: list[float] = []
+    for f in (0.25, 0.5, 0.75):
+        raw_t = start_time + span * f
+        snapped = round(round((raw_t - start_time) / nice_step) * nice_step + start_time, 4)
+        if start_time + 1e-6 < snapped <= shared_tau + 1e-6 and snapped not in cands:
+            cands.append(float(snapped))
+    return cands if cands else [round(start_time + span * f, 2) for f in (0.25, 0.5, 0.75)]
+
+
 def compute_direct_curve_summary(
     arm: ExtractedArm,
     curve_type: Literal["survival", "cuminc"] = "survival",
@@ -1429,9 +1469,18 @@ class KMDigitizePipeline:
         y_scale = "proportion" if state.source_kind == "vector_pdf" else state.calibration.y_scale
         match_by_arm = {m.arm_id: m for m in state.arm_matches}
 
-        # Always compute direct curve summaries (median, landmarks, RMST) even when N/risk-table is missing!
+        # Always compute direct curve summaries (median, landmarks, RMST) on a SINGLE shared landmark grid!
         valid_max_ts = [float(np.max(a.times)) for a in state.extracted_arms if len(a.times) > 0]
         shared_curve_tau = min(valid_max_ts) if valid_max_ts else state.start_time
+        eff_landmarks = (
+            list(landmark_times)
+            if landmark_times
+            else _choose_shared_default_landmarks(
+                state.start_time,
+                shared_curve_tau,
+                risk_timepoints=state.risk_table.timepoints if state.risk_table else None,
+            )
+        )
         for arm in state.extracted_arms:
             if len(arm.times) < 2:
                 continue
@@ -1450,7 +1499,7 @@ class KMDigitizePipeline:
                     curve_type=state.curve_type,
                     y_scale=y_scale,
                     start_time=state.start_time,
-                    landmark_times=landmark_times,
+                    landmark_times=eff_landmarks,
                     rmst_tau=shared_curve_tau,
                 )
             )
@@ -1580,7 +1629,7 @@ class KMDigitizePipeline:
                 ref_id = non_zero[0] if non_zero else avail_ids[0]
             state.arm_summaries, state.pairwise_comparisons = compute_study_summary(
                 state.ipd_constrained,
-                landmark_times=landmark_times,
+                landmark_times=eff_landmarks,
                 ref_arm_id=ref_id,
                 start_time=state.start_time,
             )
@@ -1717,25 +1766,34 @@ def render_qc_overlay(state: DigitizationState) -> Image.Image:
     ax.axis("off")
 
     palette = ["#E63946", "#1D3557", "#2A9D8F", "#F4A261", "#7B2CBF", "#264653"]
+    refit_styles = ["--", "-.", ":", (0, (5, 2, 1, 2)), (0, (3, 1, 1, 1)), "--"]
     if state.layout is not None:
         p = state.layout.plot_panel
         ax.add_patch(
             plt.Rectangle((p.x1, p.y1), p.width, p.height, fill=False, edgecolor="#00B4D8", linewidth=1.2, linestyle=":")
         )
 
-    # Plot digitized step curves + censoring ticks
+    match_by_arm = {m.arm_id: m for m in state.arm_matches}
+    color_by_arm_id: dict[int, str] = {}
+    style_by_arm_id: dict[int, object] = {}
+
+    # Plot digitized step curves + censoring ticks using matched display labels
     for idx, arm in enumerate(state.extracted_arms):
         col = palette[idx % len(palette)]
+        color_by_arm_id[arm.arm_id] = col
+        style_by_arm_id[arm.arm_id] = refit_styles[idx % len(refit_styles)]
+        m = match_by_arm.get(arm.arm_id)
+        disp_lbl = m.arm_label if m is not None else arm.label
         if arm.steps_px:
             xs = [pt[0] for pt in arm.steps_px]
             ys = [pt[1] for pt in arm.steps_px]
-            ax.step(xs, ys, where="post", color=col, linewidth=2.0, alpha=0.85, label=f"Digitized: {arm.label}")
+            ax.step(xs, ys, where="post", color=col, linewidth=2.6, alpha=0.65, label=f"Digitized: {disp_lbl}")
         if arm.censor_px:
             cxs = [pt[0] for pt in arm.censor_px]
             cys = [pt[1] for pt in arm.censor_px]
-            ax.scatter(cxs, cys, marker="+", s=36, color=col, linewidths=1.3, zorder=5)
+            ax.scatter(cxs, cys, marker="+", s=34, color=col, linewidths=1.2, zorder=5)
 
-    # Overlay re-fitted IPD Kaplan-Meier curves (dashed white/black check) to verify closed-loop agreement!
+    # Overlay re-fitted IPD Kaplan-Meier curves in matching arm colours with distinct dashed/dash-dot styles!
     if state.calibration is not None and state.arm_results_constrained:
         y_scale = "proportion" if state.source_kind == "vector_pdf" else state.calibration.y_scale
         for idx, res in enumerate(state.arm_results_constrained):
@@ -1746,14 +1804,19 @@ def render_qc_overlay(state: DigitizationState) -> Image.Image:
             if y_scale == "percent":
                 ky = ky * 100.0
             px_x, px_y = state.calibration.data_to_px(kt, ky)
+            arm_col = color_by_arm_id.get(res.arm_id, palette[idx % len(palette)])
+            arm_ls = style_by_arm_id.get(res.arm_id, refit_styles[idx % len(refit_styles)])
+            # Thin white halo underneath so the colour-matched dashed refit stands out sharply on top of the curve!
+            ax.step(px_x, px_y, where="post", color="white", linewidth=2.4, linestyle="-", alpha=0.55, zorder=6)
             ax.step(
                 px_x,
                 px_y,
                 where="post",
-                color="black",
-                linewidth=1.2,
-                linestyle="--",
-                alpha=0.85,
+                color=arm_col,
+                linewidth=1.5,
+                linestyle=arm_ls,
+                alpha=0.98,
+                zorder=7,
                 label=f"IPD refit: {res.arm_label} (MAE={res.km_mae:.4f})",
             )
 

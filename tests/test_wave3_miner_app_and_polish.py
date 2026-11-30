@@ -276,3 +276,78 @@ def test_streamlit_apptest_renders_all_five_tabs() -> None:
     at.run()
     assert not at.exception, f"Active 5-tab workspace render exception: {at.exception}"
     assert len(at.tabs) == 5
+
+
+def test_ux_shared_landmarks_crop_seed_calibration_and_invert_hr() -> None:
+    """Verify shared landmark grid across unequal arm lengths, Plotly crop/seed parsers, calibration overlay, and HR invert."""
+    from kmdigitize.app import (
+        crop_pil_by_frac,
+        extract_box_crop_from_plotly_event,
+        extract_seed_xy_from_plotly_event,
+        format_pairwise_row,
+        render_calibration_overlay,
+    )
+    from kmdigitize.reconstruction.stats import PairwiseComparisonStats
+
+    # 1. Shared landmark timepoints MUST be identical across arms even when arm max follow-ups differ!
+    img = Image.new("RGB", (320, 220), (255, 255, 255))
+    calib = AxisCalibration(
+        x_slope=0.15, x_intercept=-3.0, y_slope=-0.01, y_intercept=1.2,
+        x_residual_px=0.1, y_residual_px=0.1, y_scale="proportion", x_inliers=4, y_inliers=4,
+    )
+    arm_short = ExtractedArm(
+        arm_id=0, label="Short Arm", steps_px=[(20.0, 20.0), (160.0, 60.0)],
+        times=np.array([0.0, 21.3]), values=np.array([1.0, 0.6]),
+    )
+    arm_long = ExtractedArm(
+        arm_id=1, label="Long Arm", steps_px=[(20.0, 20.0), (260.0, 90.0)],
+        times=np.array([0.0, 36.7]), values=np.array([1.0, 0.3]),
+    )
+    state = DigitizationState(
+        source_path=Path("test.png"),
+        source_kind="raster_ml",
+        image=img,
+        calibration=calib,
+        x_ticks_obs=[TickObservation(px=20.0, raw_text="0", parsed_value=0.0), TickObservation(px=260.0, raw_text="36", parsed_value=36.0)],
+        y_ticks_obs=[TickObservation(px=20.0, raw_text="1.0", parsed_value=1.0), TickObservation(px=120.0, raw_text="0.0", parsed_value=0.0)],
+        extracted_arms=[arm_short, arm_long],
+    )
+    pipe = KMDigitizePipeline()
+    pipe.run_stage4(state)  # landmark_times=None!
+    assert len(state.direct_curve_summaries) == 2
+    lm_keys_0 = list(state.direct_curve_summaries[0].landmarks.keys())
+    lm_keys_1 = list(state.direct_curve_summaries[1].landmarks.keys())
+    assert lm_keys_0 == lm_keys_1 and len(lm_keys_0) >= 2, f"Landmarks differed between arms: {lm_keys_0} vs {lm_keys_1}"
+
+    # 2. Calibration visual overlay renders cleanly
+    cal_im = render_calibration_overlay(state)
+    assert cal_im.width > 100 and cal_im.height > 100
+
+    # 3. Click-and-drag Plotly box crop & magnified PIL crop helper
+    ev_box = {"selection": {"box": [{"x": [100.0, 400.0], "y": [50.0, 250.0]}], "points": []}}
+    frac = extract_box_crop_from_plotly_event(ev_box, img_w=500, img_h=500)
+    assert frac == (0.2, 0.1, 0.8, 0.5)
+    cropped = crop_pil_by_frac(Image.new("RGB", (500, 500)), frac)
+    assert cropped.size == (300, 200)
+
+    # 4. Plotly click seed parser (single click point & tiny box center)
+    assert extract_seed_xy_from_plotly_event({"selection": {"points": [{"x": 145.0, "y": 88.0}], "box": []}}) == (145.0, 88.0)
+    assert extract_seed_xy_from_plotly_event({"selection": {"box": [{"x": [140.0, 150.0], "y": [80.0, 90.0]}]}}) == (145.0, 85.0)
+
+    # 5. Cox HR formatter & Invert HR toggle
+    comp = PairwiseComparisonStats(
+        ref_arm_label="Chemo",
+        comp_arm_label="Nivo + Chemo",
+        hazard_ratio=0.50,
+        hr_ci_lower=0.25,
+        hr_ci_upper=0.80,
+        cox_p_value=0.004,
+        logrank_chi2=8.1,
+        logrank_p_value=0.0044,
+    )
+    row_std = format_pairwise_row(comp, invert=False)
+    assert row_std["Contrast (Arm vs Ref)"] == "Nivo + Chemo vs Chemo"
+    assert row_std["Cox HR"] == "0.50" and row_std["95% CI"] == "0.25–0.80"
+    row_inv = format_pairwise_row(comp, invert=True)
+    assert row_inv["Contrast (Arm vs Ref)"] == "Chemo vs Nivo + Chemo"
+    assert row_inv["Cox HR"] == "2.00" and row_inv["95% CI"] == "1.25–4.00"
