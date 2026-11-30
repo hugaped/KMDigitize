@@ -25,6 +25,11 @@ from PIL import Image, ImageDraw
 
 from kmdigitize.ml.stage2_ocr.calibration import TickObservation
 from kmdigitize.ml.stage2_ocr.risk_table import ParsedRiskTable
+from kmdigitize.pdf_scanner import (
+    CandidateKMFigure,
+    detect_panel_candidates_on_image,
+    scan_pdf_for_km_candidates,
+)
 from kmdigitize.pipeline import (
     DigitizationState,
     KMDigitizePipeline,
@@ -40,9 +45,10 @@ LOCAL_EXAMPLES: dict[str, str] = {
     "NICE TA876 — CheckMate 816 OS (2 arms)": "benchmarks/nice_ta/ta876_imgs/flate_008_891x462.png",
     "NICE TA876 — CheckMate 816 TTDM (2 arms)": "benchmarks/nice_ta/ta876_imgs/flate_009_879x660.png",
     "NICE TA876 — CheckMate 816 pCR (4 arms)": "benchmarks/nice_ta/ta876_imgs/flate_011_754x610.png",
+    "NICE TA876 — Full 498-Page Committee Papers PDF (Try PDF Scanner!)": "benchmarks/nice_ta/ta876_Committee_nbsp_papers_PDF_6_98_MB.pdf",
     "NEJM — AZD1222 Vaccine CumInc (Day 15, N=17,662)": "benchmarks/pmc_domains/images/vaccine_id_PMC8522798_f4.jpg",
     "PMC — Orthopaedics Wrapped Risk Table + Dashed CIs": "benchmarks/pmc_domains/images/orthopaedics_PMC11401573_fig3.jpg",
-    "PMC — ESC 5-Arm Composite (Crop 1 Panel)": "benchmarks/pmc_domains/images/cardiology_PMC10966276_ehf214665-fi.jpg",
+    "PMC — ESC 5-Arm 3-Panel Composite (Try Panel Splitter!)": "benchmarks/pmc_domains/images/cardiology_PMC10966276_ehf214665-fi.jpg",
 }
 
 
@@ -553,7 +559,10 @@ def build_export_zip_bytes(state: DigitizationState) -> tuple[bytes, dict[str, b
 
 def load_pdf_preview(pdf_bytes: bytes, page_index: int, dpi: int = 160) -> tuple[Image.Image, int]:
     """Render a PDF page from in-memory bytes using PyMuPDF and return ``(PIL.Image, num_pages)``."""
-    import fitz  # type: ignore[import-not-found]
+    try:
+        import pymupdf as fitz  # type: ignore[import-not-found]
+    except ImportError:
+        import fitz  # type: ignore[import-not-found]
 
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     try:
@@ -565,6 +574,38 @@ def load_pdf_preview(pdf_bytes: bytes, page_index: int, dpi: int = 160) -> tuple
         return img, n_pages
     finally:
         doc.close()
+
+
+def sort_km_candidates(
+    candidates: list[CandidateKMFigure],
+    mode: str = "page",
+) -> list[CandidateKMFigure]:
+    """Order detected KM plot candidates either by PDF page/reading order or highest confidence."""
+    if mode == "confidence":
+        return sorted(candidates, key=lambda c: (-float(c.km_score), int(c.page_index), int(c.panel_index)))
+    return sorted(candidates, key=lambda c: (int(c.page_index), int(c.panel_index)))
+
+
+def format_candidate_label(
+    cand: CandidateKMFigure,
+    idx: int,
+    total: int,
+    is_pdf: bool = True,
+) -> str:
+    """Format a concise, informative label for the candidate dropdown cycler."""
+    parts: list[str] = [f"{idx + 1}/{total}"]
+    if is_pdf:
+        parts.append(f"Page {cand.page_index + 1}")
+    if cand.n_panels_on_page > 1 or not is_pdf:
+        parts.append(f"Panel {cand.panel_index + 1}/{cand.n_panels_on_page}")
+    parts.append(f"[{cand.confidence_tier}]")
+    if cand.has_risk_table:
+        parts.append("Risk table")
+    head = " · ".join(parts)
+    if cand.caption_snippet:
+        snip = cand.caption_snippet[:68] + ("…" if len(cand.caption_snippet) > 68 else "")
+        return f"{head} — {snip}"
+    return head
 
 
 def _make_clickable_plotly_image(
@@ -891,9 +932,18 @@ def run_streamlit_app() -> None:
     st.session_state.setdefault("km_seed_feedback", None)
     st.session_state.setdefault("km_ref_arm_id", None)
     st.session_state.setdefault("km_state_rev", 0)
+    st.session_state.setdefault("km_scan_candidates", None)
+    st.session_state.setdefault("km_scan_meta", None)
+    st.session_state.setdefault("km_scan_selected_id", None)
+    st.session_state.setdefault("km_scan_sort", "page")
 
     def _bump_state_rev() -> None:
         st.session_state["km_state_rev"] = int(st.session_state.get("km_state_rev", 0)) + 1
+
+    def _clear_scan_state() -> None:
+        st.session_state["km_scan_candidates"] = None
+        st.session_state["km_scan_meta"] = None
+        st.session_state["km_scan_selected_id"] = None
 
     def _clear_all_session(reset_uploader: bool = True) -> None:
         for k in (
@@ -919,6 +969,7 @@ def run_streamlit_app() -> None:
         st.session_state["km_pending_action"] = None
         st.session_state["km_ref_arm_id"] = None
         st.session_state["km_source_sig"] = None
+        _clear_scan_state()
         _bump_state_rev()
         if reset_uploader:
             st.session_state["uploader_nonce"] += 1
@@ -1002,7 +1053,7 @@ def run_streamlit_app() -> None:
             else:
                 st.info("No local benchmark images found under `benchmarks/`. Switch to Upload mode.")
 
-        # Automatically clear stale digitization/crop when switching to a brand-new figure
+        # Automatically clear stale digitization/crop/scan when switching to a brand-new figure
         if source_sig != st.session_state.get("km_source_sig"):
             for k in ("km_state", "km_elapsed", "km_opts", "km_seed_feedback"):
                 st.session_state.pop(k, None)
@@ -1013,6 +1064,7 @@ def run_streamlit_app() -> None:
             st.session_state["km_pdf_page"] = 0
             st.session_state["km_ref_arm_id"] = None
             st.session_state["km_source_sig"] = source_sig
+            _clear_scan_state()
             _bump_state_rev()
 
         use_vector_fastpath = True
@@ -1111,48 +1163,365 @@ def run_streamlit_app() -> None:
         if is_digitizing:
             sidebar_progress_slot.info("Running offline pipeline (typically 12–25s on CPU)...")
 
-    # --- Top-of-window PDF Page Navigator (right above the graph window!) ---
-    if is_pdf and preview_img is not None and n_pdf_pages > 1:
+    # --- Top-of-window PDF Page Navigator & Offline KM Plot / Panel Scanner ---
+    is_scanning_pdf = st.session_state.get("km_pending_action") == "scan_pdf"
+    is_scanning_img = st.session_state.get("km_pending_action") == "scan_image"
+
+    if is_pdf and preview_img is not None:
         cur_p = int(st.session_state["km_pdf_page"])
-        nav1, nav2, nav3, nav4 = st.columns([1.2, 2.2, 1.4, 1.2])
-        with nav1:
-            if st.button("◀ Previous Page", use_container_width=True, disabled=(cur_p <= 0) or is_busy):
-                st.session_state["km_pdf_page"] = max(0, cur_p - 1)
-                st.session_state["km_crop_frac"] = None
-                st.session_state["km_crop_nonce"] += 1
-                st.session_state.pop("km_state", None)
-                st.rerun()
-        with nav2:
-            st.markdown(
-                f"<div style='text-align:center;padding-top:6px;font-weight:600;'>"
-                f"PDF Page {cur_p + 1} of {n_pdf_pages}</div>",
-                unsafe_allow_html=True,
-            )
-        with nav3:
-            jump_p = int(
-                st.number_input(
-                    "Jump to page",
-                    min_value=1,
-                    max_value=n_pdf_pages,
-                    value=cur_p + 1,
-                    step=1,
-                    label_visibility="collapsed",
-                    disabled=is_busy,
+        if n_pdf_pages > 1:
+            nav1, nav2, nav3, nav4, nav5 = st.columns([1.15, 1.55, 1.05, 1.05, 1.75])
+            with nav1:
+                if st.button("◀ Prev Page", use_container_width=True, disabled=(cur_p <= 0) or is_busy):
+                    st.session_state["km_pdf_page"] = max(0, cur_p - 1)
+                    st.session_state["km_crop_frac"] = None
+                    st.session_state["km_crop_nonce"] += 1
+                    st.session_state["km_scan_selected_id"] = None
+                    st.session_state.pop("km_state", None)
+                    st.rerun()
+            with nav2:
+                st.markdown(
+                    f"<div style='text-align:center;padding-top:6px;font-weight:600;'>"
+                    f"PDF Page {cur_p + 1} of {n_pdf_pages}</div>",
+                    unsafe_allow_html=True,
                 )
-            ) - 1
-            if jump_p != cur_p:
-                st.session_state["km_pdf_page"] = jump_p
-                st.session_state["km_crop_frac"] = None
+            with nav3:
+                jump_p = int(
+                    st.number_input(
+                        "Jump to page",
+                        min_value=1,
+                        max_value=n_pdf_pages,
+                        value=cur_p + 1,
+                        step=1,
+                        label_visibility="collapsed",
+                        disabled=is_busy,
+                    )
+                ) - 1
+                if jump_p != cur_p:
+                    st.session_state["km_pdf_page"] = jump_p
+                    st.session_state["km_crop_frac"] = None
+                    st.session_state["km_crop_nonce"] += 1
+                    st.session_state["km_scan_selected_id"] = None
+                    st.session_state.pop("km_state", None)
+                    st.rerun()
+            with nav4:
+                if st.button("Next Page ▶", use_container_width=True, disabled=(cur_p >= n_pdf_pages - 1) or is_busy):
+                    st.session_state["km_pdf_page"] = min(n_pdf_pages - 1, cur_p + 1)
+                    st.session_state["km_crop_frac"] = None
+                    st.session_state["km_crop_nonce"] += 1
+                    st.session_state["km_scan_selected_id"] = None
+                    st.session_state.pop("km_state", None)
+                    st.rerun()
+            with nav5:
+                scan_lbl = "Scanning PDF..." if is_scanning_pdf else "Scan PDF for KM Plots"
+                if st.button(
+                    scan_lbl,
+                    type="secondary",
+                    use_container_width=True,
+                    disabled=(not s1_ok) or is_busy,
+                    help=(
+                        "Automatically scan the entire PDF offline, identify every potential Kaplan–Meier plot "
+                        "(including its page number), and split multi-panel figures into separate selectable panels."
+                    ),
+                ):
+                    st.session_state["km_pending_action"] = "scan_pdf"
+                    st.rerun()
+        else:
+            sp_l, sp_r = st.columns([4.4, 2.1])
+            sp_l.caption("Single-page PDF loaded. Multi-panel figure? Auto-split every KM panel into selectable crops.")
+            scan_lbl = "Scanning PDF..." if is_scanning_pdf else "Detect / Split KM Panels"
+            if sp_r.button(
+                scan_lbl,
+                type="secondary",
+                use_container_width=True,
+                disabled=(not s1_ok) or is_busy,
+            ):
+                st.session_state["km_pending_action"] = "scan_pdf"
+                st.rerun()
+    elif preview_img is not None:
+        sp_l, sp_r = st.columns([4.4, 2.1])
+        sp_l.caption(
+            "Multi-panel composite figure (e.g. A/B/C)? Automatically detect and split each KM panel into selectable crops."
+        )
+        split_lbl = "Detecting panels..." if is_scanning_img else "Auto-Detect / Split Panels"
+        if sp_r.button(
+            split_lbl,
+            type="secondary",
+            use_container_width=True,
+            disabled=(not s1_ok) or is_busy,
+            help="Run offline Stage 1 layout detection (~0.6s) to separate individual KM panels inside a multi-panel figure.",
+        ):
+            st.session_state["km_pending_action"] = "scan_image"
+            st.rerun()
+
+    # --- Execute pending PDF or multi-panel image scan with live progress bar ---
+    if st.session_state.get("km_pending_action") == "scan_pdf" and raw_pdf_bytes:
+        with st.status(f"Scanning {n_pdf_pages}-page PDF for potential KM plots (100% offline)...", expanded=True) as scan_status:
+            scan_prog = st.progress(0, text=f"Pre-screening {n_pdf_pages} PDF pages with PyMuPDF...")
+            t0 = time.perf_counter()
+            try:
+                pipe = _load_pipeline(weights_dir_str)
+                s1 = pipe._get_stage1()
+
+                def _on_scan_progress(done: int, total: int, page_1idx: int, found_so_far: int) -> None:
+                    frac_p = int(round(100.0 * done / max(1, total)))
+                    scan_prog.progress(
+                        min(99, max(5, frac_p)),
+                        text=(
+                            f"Inspecting figure page {done}/{total} (PDF page {page_1idx}) — "
+                            f"{found_so_far} potential KM panel(s) found so far..."
+                        ),
+                    )
+
+                n_tot_p, n_pre_p, found_cands = scan_pdf_for_km_candidates(
+                    raw_pdf_bytes,
+                    stage1_detector=s1,
+                    progress_cb=_on_scan_progress,
+                )
+            except Exception as exc:
+                st.session_state["km_pending_action"] = None
+                scan_status.update(label=f"PDF scan failed: {exc}", state="error")
+                st.error(f"PDF scan error: {exc}")
+                st.stop()
+
+            dt_scan = time.perf_counter() - t0
+            scan_prog.progress(100, text=f"Scan complete in {dt_scan:.1f}s — found {len(found_cands)} potential KM panel(s)!")
+            scan_status.update(
+                label=f"PDF scan complete ({dt_scan:.1f}s · {len(found_cands)} panel(s) across {n_pre_p} figure pages)",
+                state="complete",
+            )
+
+        st.session_state["km_scan_candidates"] = found_cands
+        st.session_state["km_scan_meta"] = {
+            "total_pages": n_tot_p,
+            "prescreened_pages": n_pre_p,
+            "elapsed_s": dt_scan,
+            "is_pdf": True,
+        }
+        if found_cands:
+            ordered0 = sort_km_candidates(found_cands, st.session_state.get("km_scan_sort", "page"))
+            first_c = ordered0[0]
+            st.session_state["km_scan_selected_id"] = first_c.candidate_id
+            st.session_state["km_pdf_page"] = first_c.page_index
+            st.session_state["km_crop_frac"] = first_c.crop_box_frac
+            st.session_state["km_crop_nonce"] += 1
+            st.session_state.pop("km_state", None)
+            _bump_state_rev()
+        else:
+            st.session_state["km_scan_selected_id"] = None
+        st.session_state["km_pending_action"] = None
+        st.rerun()
+
+    if st.session_state.get("km_pending_action") == "scan_image" and preview_img is not None:
+        with st.spinner("Detecting and splitting KM panels (100% offline)..."):
+            t0 = time.perf_counter()
+            try:
+                pipe = _load_pipeline(weights_dir_str)
+                s1 = pipe._get_stage1()
+                found_cands = detect_panel_candidates_on_image(preview_img, stage1_detector=s1, page_index=0)
+            except Exception as exc:
+                st.session_state["km_pending_action"] = None
+                st.error(f"Panel detection error: {exc}")
+                st.stop()
+            dt_scan = time.perf_counter() - t0
+
+        st.session_state["km_scan_candidates"] = found_cands
+        st.session_state["km_scan_meta"] = {
+            "total_pages": 1,
+            "prescreened_pages": 1,
+            "elapsed_s": dt_scan,
+            "is_pdf": False,
+        }
+        if found_cands:
+            first_c = found_cands[0]
+            st.session_state["km_scan_selected_id"] = first_c.candidate_id
+            st.session_state["km_crop_frac"] = first_c.crop_box_frac
+            st.session_state["km_crop_nonce"] += 1
+            st.session_state.pop("km_state", None)
+            _bump_state_rev()
+        else:
+            st.session_state["km_scan_selected_id"] = None
+        st.session_state["km_pending_action"] = None
+        st.rerun()
+
+    # --- Detected Potential KM Plots Cycler & Interactive Thumbnail Gallery ---
+    scan_cands: Optional[list[CandidateKMFigure]] = st.session_state.get("km_scan_candidates")
+    if scan_cands is not None:
+        scan_meta: dict[str, Any] = st.session_state.get("km_scan_meta") or {}
+        scan_is_pdf = bool(scan_meta.get("is_pdf", is_pdf))
+        has_state_now = "km_state" in st.session_state
+
+        if len(scan_cands) == 0:
+            nc1, nc2 = st.columns([5.2, 1.2])
+            nc1.info(
+                "No potential Kaplan–Meier plots were automatically detected. "
+                "You can still navigate pages manually and click-and-drag a crop box below."
+            )
+            if nc2.button("Dismiss", use_container_width=True, disabled=is_busy):
+                _clear_scan_state()
+                st.rerun()
+        else:
+            def _activate_candidate(cand: CandidateKMFigure) -> None:
+                st.session_state["km_scan_selected_id"] = cand.candidate_id
+                if scan_is_pdf:
+                    st.session_state["km_pdf_page"] = int(cand.page_index)
+                st.session_state["km_crop_frac"] = cand.crop_box_frac
                 st.session_state["km_crop_nonce"] += 1
                 st.session_state.pop("km_state", None)
+                _bump_state_rev()
                 st.rerun()
-        with nav4:
-            if st.button("Next Page ▶", use_container_width=True, disabled=(cur_p >= n_pdf_pages - 1) or is_busy):
-                st.session_state["km_pdf_page"] = min(n_pdf_pages - 1, cur_p + 1)
-                st.session_state["km_crop_frac"] = None
-                st.session_state["km_crop_nonce"] += 1
-                st.session_state.pop("km_state", None)
-                st.rerun()
+
+            with st.container(border=True):
+                sort_mode = st.session_state.get("km_scan_sort", "page")
+                ordered_cands = sort_km_candidates(scan_cands, mode=sort_mode)
+                n_found = len(ordered_cands)
+                n_pages_hit = len({c.page_index for c in ordered_cands})
+                dt_s = float(scan_meta.get("elapsed_s", 0.0))
+
+                # Summary & Sort Header
+                sh1, sh2, sh3 = st.columns([3.7, 1.6, 1.1])
+                if scan_is_pdf:
+                    tot_p = int(scan_meta.get("total_pages", n_pdf_pages))
+                    sh1.markdown(
+                        f"**Detected Potential KM Plots:** {n_found} panel(s) across {n_pages_hit} page(s) of {tot_p} "
+                        f"<span style='color:#6c757d;font-size:12px;'>({dt_s:.1f}s offline)</span>",
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    sh1.markdown(
+                        f"**Detected KM Panels:** {n_found} separate panel(s) found "
+                        f"<span style='color:#6c757d;font-size:12px;'>({dt_s:.1f}s offline)</span>",
+                        unsafe_allow_html=True,
+                    )
+
+                sort_labels = {"page": "Sort: Page order", "confidence": "Sort: Highest confidence"}
+                sort_choice = sh2.selectbox(
+                    "Sort detected plots",
+                    ["page", "confidence"],
+                    index=0 if sort_mode == "page" else 1,
+                    format_func=lambda k: sort_labels[k],
+                    label_visibility="collapsed",
+                    accept_new_options=False,
+                    disabled=is_busy,
+                    key="km_scan_sort_sel",
+                )
+                if sort_choice != sort_mode:
+                    st.session_state["km_scan_sort"] = sort_choice
+                    st.rerun()
+                if sh3.button("Clear Scan", use_container_width=True, disabled=is_busy):
+                    _clear_scan_state()
+                    st.rerun()
+
+                # Locate currently selected candidate index (None if user manually navigated to another page)
+                sel_id = st.session_state.get("km_scan_selected_id")
+                cur_idx_opt: Optional[int] = next(
+                    (i for i, c in enumerate(ordered_cands) if c.candidate_id == sel_id),
+                    None,
+                )
+
+                # Click-only candidate cycler (Prev | Dropdown | Next)
+                st.markdown(
+                    "<style>"
+                    "div[data-testid='stSelectbox'] div[aria-label='Select detected KM plot'] input,"
+                    "div[data-testid='stSelectbox'] div[aria-label='Sort detected plots'] input"
+                    "{caret-color:transparent !important;pointer-events:none !important;width:0px !important;opacity:0 !important;}"
+                    "</style>",
+                    unsafe_allow_html=True,
+                )
+                cy1, cy2, cy3 = st.columns([1.15, 4.1, 1.15])
+                with cy1:
+                    if st.button(
+                        "◀ Prev Plot",
+                        use_container_width=True,
+                        disabled=(n_found <= 1 and cur_idx_opt is not None) or is_busy,
+                    ):
+                        prev_i = (cur_idx_opt - 1) % n_found if cur_idx_opt is not None else n_found - 1
+                        _activate_candidate(ordered_cands[prev_i])
+                with cy2:
+                    labels = [format_candidate_label(c, i, n_found, is_pdf=scan_is_pdf) for i, c in enumerate(ordered_cands)]
+                    if cur_idx_opt is None:
+                        opts_idx = [-1] + list(range(n_found))
+                        chosen_opt = st.selectbox(
+                            "Select detected KM plot",
+                            opts_idx,
+                            index=0,
+                            format_func=lambda i: "Choose a detected KM plot to jump..." if i == -1 else labels[i],
+                            label_visibility="collapsed",
+                            accept_new_options=False,
+                            disabled=is_busy,
+                            key=f"km_scan_cycler_{sort_mode}_{n_found}_none",
+                        )
+                        if int(chosen_opt) >= 0:
+                            _activate_candidate(ordered_cands[int(chosen_opt)])
+                    else:
+                        chosen_idx = st.selectbox(
+                            "Select detected KM plot",
+                            list(range(n_found)),
+                            index=cur_idx_opt,
+                            format_func=lambda i: labels[i],
+                            label_visibility="collapsed",
+                            accept_new_options=False,
+                            disabled=is_busy,
+                            key=f"km_scan_cycler_{sort_mode}_{n_found}_{sel_id}",
+                        )
+                        if int(chosen_idx) != cur_idx_opt:
+                            _activate_candidate(ordered_cands[int(chosen_idx)])
+                with cy3:
+                    if st.button(
+                        "Next Plot ▶",
+                        use_container_width=True,
+                        disabled=(n_found <= 1 and cur_idx_opt is not None) or is_busy,
+                    ):
+                        next_i = (cur_idx_opt + 1) % n_found if cur_idx_opt is not None else 0
+                        _activate_candidate(ordered_cands[next_i])
+
+                # Expandable Visual Thumbnail Gallery (click any panel card to load & magnify it!)
+                with st.expander(
+                    f"Thumbnail Gallery — Click Any Plot to Load & Digitize ({n_found})",
+                    expanded=not has_state_now,
+                ):
+                    n_cols = 4 if n_found >= 4 else (3 if n_found == 3 else 2)
+                    for row_start in range(0, n_found, n_cols):
+                        row_items = ordered_cands[row_start : row_start + n_cols]
+                        cols = st.columns(n_cols)
+                        for col_i, cand in enumerate(row_items):
+                            is_sel = cand.candidate_id == sel_id
+                            tier_bg, tier_fg = (
+                                ("#D1E7DD", "#0F5132")
+                                if cand.confidence_tier == "High"
+                                else (("#FFF3CD", "#664D03") if cand.confidence_tier == "Medium" else ("#E9ECEF", "#495057"))
+                            )
+                            loc_badge = (
+                                f"Page {cand.page_index + 1}" + (f" · Panel {cand.panel_index + 1}/{cand.n_panels_on_page}" if cand.n_panels_on_page > 1 else "")
+                                if scan_is_pdf
+                                else f"Panel {cand.panel_index + 1}/{cand.n_panels_on_page}"
+                            )
+                            rt_pill = (
+                                "<span style='background:#E0F2FE;color:#075985;padding:1px 6px;border-radius:4px;font-size:11px;margin-left:4px;'>Risk table</span>"
+                                if cand.has_risk_table
+                                else ""
+                            )
+                            with cols[col_i]:
+                                with st.container(border=True):
+                                    st.markdown(
+                                        f"<div style='display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin-bottom:6px;'>"
+                                        f"<strong style='font-size:12.5px;'>{loc_badge}</strong>"
+                                        f"<span style='background:{tier_bg};color:{tier_fg};padding:1px 6px;border-radius:4px;font-size:11px;font-weight:600;'>{cand.confidence_tier}</span>"
+                                        f"{rt_pill}</div>",
+                                        unsafe_allow_html=True,
+                                    )
+                                    st.image(cand.thumbnail, use_container_width=True)
+                                    if cand.caption_snippet:
+                                        snip = cand.caption_snippet[:64] + ("…" if len(cand.caption_snippet) > 64 else "")
+                                        st.caption(snip)
+                                    if st.button(
+                                        "Selected ✓" if is_sel else "Select Plot",
+                                        key=f"km_scan_card_{cand.candidate_id}",
+                                        type="primary" if is_sel else "secondary",
+                                        use_container_width=True,
+                                        disabled=is_sel or is_busy,
+                                    ):
+                                        _activate_candidate(cand)
 
     # --- Execute pending digitization with live progress bar (button is already greyed out!) ---
     if st.session_state.get("km_pending_action") == "digitize" and preview_img is not None:

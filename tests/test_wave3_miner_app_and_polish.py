@@ -444,3 +444,153 @@ def test_monotonic_x_tick_filtering_and_pixel_locked_qc_layers() -> None:
     im_all = render_qc_overlay(state, show_digitized=True, show_reconstructed=True, show_panel_box=True)
     im_raw = render_qc_overlay(state, show_digitized=False, show_reconstructed=False, show_panel_box=False)
     assert im_all.size == im_raw.size, f"QC layer toggle changed image size: {im_all.size} vs {im_raw.size}"
+
+
+def test_pdf_and_multipanel_scanner_splitting_filtering_and_apptest() -> None:
+    """Verify multi-panel splitting, table/bar-chart rejection, PyMuPDF pre-screening, and Streamlit scanner UI."""
+    from streamlit.testing.v1 import AppTest
+
+    from kmdigitize.app import format_candidate_label, sort_km_candidates
+    from kmdigitize.ml.onnx_runners import LayoutDetection, Stage1LayoutResult
+    from kmdigitize.pdf_scanner import (
+        CandidateKMFigure,
+        _deduplicate_panels,
+        _sort_panels_reading_order,
+        detect_panel_candidates_on_image,
+        prescreen_pdf_pages,
+        scan_pdf_for_km_candidates,
+    )
+
+    def _det(cls_name: str, conf: float, x1: float, y1: float, x2: float, y2: float) -> LayoutDetection:
+        return LayoutDetection(cls_id=0, cls_name=cls_name, box=BBox(x1=x1, y1=y1, x2=x2, y2=y2), confidence=conf)
+
+    # 1. Deduplication + 2x2 reading-order sort
+    raw_2x2 = [
+        _det("plot_panel", 0.90, 520, 420, 920, 740),  # row 2 right
+        _det("plot_panel", 0.95, 60, 60, 420, 360),    # row 1 left
+        _det("plot_panel", 0.70, 68, 66, 415, 355),    # duplicate of row 1 left
+        _det("plot_panel", 0.92, 520, 65, 920, 365),   # row 1 right
+        _det("plot_panel", 0.91, 60, 415, 420, 735),   # row 2 left
+    ]
+    dedup = _deduplicate_panels(raw_2x2, img_w=1000, img_h=800)
+    assert len(dedup) == 4
+    ordered = _sort_panels_reading_order(dedup)
+    assert [(round(d.box.x1), round(d.box.y1)) for d in ordered] == [
+        (60, 60), (520, 65), (60, 415), (520, 420)
+    ]
+
+    # 2. Stub Stage 1: 2 horizontal panels where panel 0 slightly overshoots + has external right-side legend,
+    #    plus a plain text table (0 ticks) and a bar chart (0 x-ticks, 5 y-ticks) -> both non-KM boxes rejected!
+    class _StubStage1:
+        def __init__(self, dets: list[LayoutDetection]):
+            self._dets = dets
+
+        def detect(self, image: Image.Image) -> Stage1LayoutResult:
+            return Stage1LayoutResult(plot_panel=self._dets[0].box, all_detections=self._dets)
+
+    dets_multi = [
+        # Panel 0 overshoots x2=560 past panel 1's x1=540, but x_axis ends at 380 & right-side legend is 385..455
+        _det("plot_panel", 0.92, 50, 40, 560, 260),
+        _det("x_axis_region", 0.94, 50, 255, 380, 285),
+        _det("y_axis_region", 0.94, 20, 40, 52, 260),
+        _det("legend_box", 0.95, 385, 60, 455, 130),
+        *[_det("x_tick_spine", 0.90, x, 256, x + 4, 264) for x in (60, 160, 260, 360)],
+        *[_det("y_tick_spine", 0.90, 46, y, 54, y + 4) for y in (50, 110, 180, 250)],
+        # Panel 1 cleanly at x=540..880
+        _det("plot_panel", 0.96, 540, 40, 880, 260),
+        _det("x_axis_region", 0.94, 540, 255, 880, 285),
+        _det("y_axis_region", 0.94, 510, 40, 542, 260),
+        *[_det("x_tick_spine", 0.90, x, 256, x + 4, 264) for x in (550, 650, 750, 850)],
+        *[_det("y_tick_spine", 0.90, 536, y, 544, y + 4) for y in (50, 110, 180, 250)],
+        # Non-KM table (0 ticks) below -> must be rejected!
+        _det("plot_panel", 0.70, 60, 320, 400, 460),
+        # Categorical bar chart (0 x-ticks, 5 y-ticks) below right -> must be rejected!
+        _det("plot_panel", 0.85, 540, 320, 880, 460),
+        *[_det("y_tick_spine", 0.90, 536, y, 544, y + 4) for y in (330, 360, 390, 420, 450)],
+    ]
+    cands = detect_panel_candidates_on_image(
+        Image.new("RGB", (1000, 500), (255, 255, 255)),
+        stage1_detector=_StubStage1(dets_multi),
+    )
+    assert len(cands) == 2, f"Expected exactly 2 valid KM panels (table & bar chart rejected), got {len(cands)}"
+    assert cands[0].n_panels_on_page == 2 and cands[1].n_panels_on_page == 2
+    # Panel 0 must preserve its external legend (x2 >= 0.455) without crossing into Panel 1's y-axis (x1 <= 0.505)!
+    assert cands[0].crop_box_frac[2] >= 0.455
+    assert cands[0].crop_box_frac[2] <= cands[1].crop_box_frac[0] + 1e-6
+
+    # 3. Synthetic 3-page PDF pre-screening & full scan (page 1 prose, page 2 raster fig, page 3 vector KM)
+    import pymupdf
+
+    doc = pymupdf.open()
+    p0 = doc.new_page(width=595, height=842)
+    p0.insert_text((72, 100), "Plain clinical introduction paragraph with no plots or images.")
+
+    p1 = doc.new_page(width=595, height=842)
+    buf = io.BytesIO()
+    Image.new("RGB", (320, 220), (240, 245, 250)).save(buf, format="PNG")
+    p1.insert_image(pymupdf.Rect(80, 120, 480, 400), stream=buf.getvalue())
+
+    p2 = doc.new_page(width=595, height=842)
+    p2.insert_text((72, 90), "Figure 2.\nKaplan-Meier overall survival by treatment arm")
+    sh = p2.new_shape()
+    for step_i in range(12):
+        x0 = 100 + step_i * 25
+        y0 = 180 + step_i * 12
+        sh.draw_line(pymupdf.Point(x0, y0), pymupdf.Point(x0 + 25, y0))
+        sh.draw_line(pymupdf.Point(x0 + 25, y0), pymupdf.Point(x0 + 25, y0 + 12))
+    sh.finish(color=(0.1, 0.3, 0.8), width=1.5)
+    sh.commit()
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    n_tot, shortlist = prescreen_pdf_pages(pdf_bytes)
+    assert n_tot == 3
+    assert [s[0] for s in shortlist] == [1, 2], f"Expected pages [1, 2], got {shortlist}"
+    assert shortlist[0][2] is False and shortlist[1][2] is True
+
+    # Full scan using stub Stage 1 returning 1 clean KM panel per candidate page
+    dets_single = [
+        _det("plot_panel", 0.94, 120, 180, 620, 520),
+        _det("x_axis_region", 0.92, 120, 515, 620, 555),
+        _det("y_axis_region", 0.92, 75, 180, 125, 520),
+        _det("risk_table_box", 0.90, 90, 565, 620, 635),
+        *[_det("x_tick_spine", 0.90, x, 518, x + 5, 526) for x in (140, 260, 380, 500, 610)],
+        *[_det("y_tick_spine", 0.90, 118, y, 126, y + 5) for y in (190, 280, 370, 460, 515)],
+    ]
+    prog_events: list[tuple[int, int, int, int]] = []
+    tot_p, pre_p, pdf_cands = scan_pdf_for_km_candidates(
+        pdf_bytes,
+        stage1_detector=_StubStage1(dets_single),
+        progress_cb=lambda d, t, p1i, f: prog_events.append((d, t, p1i, f)),
+    )
+    assert tot_p == 3 and pre_p == 2 and len(pdf_cands) == 2
+    assert [c.page_index for c in pdf_cands] == [1, 2]
+    assert "\n" not in pdf_cands[1].caption_snippet
+    assert "Figure 2" in pdf_cands[1].caption_snippet
+    assert len(prog_events) == 2 and prog_events[-1] == (2, 2, 3, 2)
+
+    # 4. Sorting, label formatting & Streamlit AppTest interactive candidate browser!
+    pdf_cands[0].km_score = 0.62
+    pdf_cands[0].confidence_tier = "Medium"
+    pdf_cands[1].km_score = 0.97
+    pdf_cands[1].confidence_tier = "High"
+    by_conf = sort_km_candidates(pdf_cands, mode="confidence")
+    assert by_conf[0].page_index == 2
+    lbl = format_candidate_label(by_conf[0], 0, 2, is_pdf=True)
+    assert "Page 3" in lbl and "[High]" in lbl and "Risk table" in lbl
+
+    at = AppTest.from_file("app.py", default_timeout=20)
+    at.session_state["km_scan_candidates"] = pdf_cands
+    at.session_state["km_scan_meta"] = {"total_pages": 3, "prescreened_pages": 2, "elapsed_s": 1.2, "is_pdf": True}
+    at.session_state["km_scan_selected_id"] = pdf_cands[0].candidate_id
+    at.run()
+    assert not at.exception, f"Scanner browser AppTest exception: {at.exception}"
+
+    # Clicking "Next Plot ▶" should advance km_scan_selected_id cleanly to the second candidate!
+    next_btns = [b for b in at.button if "Next Plot" in b.label]
+    assert next_btns, "Expected 'Next Plot ▶' button in candidate browser"
+    next_btns[0].click().run()
+    assert not at.exception, f"Next Plot click exception: {at.exception}"
+    assert at.session_state["km_scan_selected_id"] == pdf_cands[1].candidate_id
+    assert at.session_state["km_pdf_page"] == pdf_cands[1].page_index
+    assert at.session_state["km_crop_frac"] == pdf_cands[1].crop_box_frac
