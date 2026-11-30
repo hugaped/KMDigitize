@@ -319,18 +319,22 @@ def test_ux_shared_landmarks_crop_seed_calibration_and_invert_hr() -> None:
     lm_keys_1 = list(state.direct_curve_summaries[1].landmarks.keys())
     assert lm_keys_0 == lm_keys_1 and len(lm_keys_0) >= 2, f"Landmarks differed between arms: {lm_keys_0} vs {lm_keys_1}"
 
-    # 2. Zoomable/pannable Plotly calibration plot + static PNG overlay both render cleanly
+    # 2. Pan-first & zoomable Plotly calibration plot with boxed value+(px) annotations + data URI helper
     from kmdigitize.app import (
         _make_clickable_plotly_image,
         build_calibration_plotly_figure,
+        pil_to_png_data_uri,
         update_pairwise_reference_arm,
     )
 
     cal_im = render_calibration_overlay(state)
     assert cal_im.width > 100 and cal_im.height > 100
     cal_fig = build_calibration_plotly_figure(state)
-    assert cal_fig.layout.dragmode == "zoom"
+    assert cal_fig.layout.dragmode == "pan"
     assert len(cal_fig.data) >= 3  # Image + X-ticks + Y-ticks
+    assert len(cal_fig.layout.annotations) == 4  # 2 X-tick + 2 Y-tick boxed labels with (px)
+    assert "(20px)" in cal_fig.layout.annotations[0].text
+    assert pil_to_png_data_uri(img).startswith("data:image/png;base64,")
 
     # 3. Locked seed-picker Plotly figure disables zoom/pan/box
     seed_fig = _make_clickable_plotly_image(img, dragmode=False, grid_nx=10, grid_ny=8, lock_view=True)

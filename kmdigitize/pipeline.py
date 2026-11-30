@@ -1817,7 +1817,7 @@ def render_qc_overlay(state: DigitizationState) -> Image.Image:
                 linestyle=arm_ls,
                 alpha=0.98,
                 zorder=7,
-                label=f"IPD refit: {res.arm_label} (MAE={res.km_mae:.4f})",
+                label=f"Reconstructed IPD: {res.arm_label} (MAE={res.km_mae:.4f})",
             )
 
     status_tag = "NEEDS REVIEW" if state.needs_review else "OK"
