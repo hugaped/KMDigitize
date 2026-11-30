@@ -58,10 +58,14 @@ class AxisCalibration:
 
 
 def parse_tick_number(raw_text: str) -> tuple[Optional[float], bool]:
-    """Parse axis tick label text supporting %, European commas ('0,25'), and SPSS '.00'."""
+    """Parse axis tick label text supporting %, European commas ('0,25'), SPSS '.00', and tick-stroke artifacts."""
     s = raw_text.strip()
     if not s:
         return None, False
+    # Strip trailing/leading axis tick-stroke punctuation artifacts (e.g. '100 :', '50 -', '| 0')
+    s = re.sub(r"[\s:;|_—–'\"]+$", "", s)
+    s = re.sub(r"^[\s:;|_—–'\"]+", "", s)
+    s = re.sub(r"\s*-\s*$", "", s)
     # Fix common OCR letter-digit confusions on numeric axis strips
     s = s.replace("O", "0").replace("o", "0").replace("l", "1").replace("I", "1")
     s = s.replace("−", "-").replace("–", "-")

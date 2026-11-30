@@ -266,8 +266,10 @@ def _deduplicate_extracted_arms(
                 n_ov = int(np.sum(ov))
                 min_len = max(1, min(int(np.sum(cand.decoded.active_cols)), int(np.sum(ref.decoded.active_cols))))
                 if (n_ov / float(min_len)) >= min_overlap_frac:
-                    mae = float(np.mean(np.abs(cand.decoded.y_per_col[ov] - ref.decoded.y_per_col[ov])))
-                    if mae <= overlap_mae_thresh_px:
+                    diffs = np.abs(cand.decoded.y_per_col[ov] - ref.decoded.y_per_col[ov])
+                    mae = float(np.mean(diffs))
+                    frac_close = float(np.mean(diffs <= overlap_mae_thresh_px))
+                    if mae <= overlap_mae_thresh_px or frac_close >= 0.65:
                         is_dup = True
                         break
             elif len(cand.steps_px) >= 2 and len(ref.steps_px) >= 2:
@@ -283,7 +285,8 @@ def _deduplicate_extracted_arms(
                     grid = np.linspace(lo, hi, 64)
                     yc_g = np.interp(grid, cx, cy)
                     yr_g = np.interp(grid, rx, ry)
-                    if float(np.mean(np.abs(yc_g - yr_g))) <= overlap_mae_thresh_px:
+                    diffs = np.abs(yc_g - yr_g)
+                    if float(np.mean(diffs)) <= overlap_mae_thresh_px or float(np.mean(diffs <= overlap_mae_thresh_px)) >= 0.65:
                         is_dup = True
                         break
         if is_dup:
@@ -813,7 +816,8 @@ class KMDigitizePipeline:
         ref_x = [r.refined_px for r in refine_tick_positions(img_rgb, spine, raw_x, axis="x", panel_box=panel)] if raw_x else []
         ref_y = [r.refined_px for r in refine_tick_positions(img_rgb, spine, raw_y, axis="y", panel_box=panel)] if raw_y else []
 
-        # Read axis regions with offline OCR (with safe fallback strips around panel if Stage 1 missed a box)
+        # Read axis ticks: prefer isolated per-tick CRNN recognition when Stage 1 detected >= 2 tick spines
+        # (prevents DBNet from horizontally merging '0 2 4 6 8 10' into one token or dropping single digits!)
         w, h = state.image.size
         x_box = state.layout.x_axis_region or BBox(
             x1=max(0.0, panel.x1 - 30.0),
@@ -828,10 +832,99 @@ class KMDigitizePipeline:
             y2=min(float(h), panel.y2 + 25.0),
         )
 
-        x_tokens = self.ocr.read_crop(state.image, x_box)
-        y_tokens = self.ocr.read_crop(state.image, y_box)
-        state.x_ticks_obs = _pair_ticks_with_ocr(ref_x, x_tokens, axis="x")
-        state.y_ticks_obs = _pair_ticks_with_ocr(ref_y, y_tokens, axis="y")
+        has_read_cell = hasattr(self.ocr, "read_cell") and callable(getattr(self.ocr, "read_cell"))
+
+        def _read_isolated_ticks(
+            coords: list[float],
+            axis: Literal["x", "y"],
+            rotate_deg: float = 0.0,
+        ) -> list[TickObservation]:
+            if not has_read_cell or len(coords) < 2:
+                return []
+            ordered = sorted(coords)
+            spacing = float(np.median(np.diff(ordered))) if len(ordered) >= 2 else 80.0
+            half_w = max(14.0, min(0.42 * spacing, 90.0))
+            out_obs: list[TickObservation] = []
+            for pos in ordered:
+                if axis == "x":
+                    # Stay cleanly below the x-axis spine and outward ticks (spine_y + 7..y2)
+                    y_top = max(x_box.y1, spine.x_spine_y + 7.0)
+                    y_bot = max(y_top + 16.0, min(float(h), x_box.y2 + 6.0))
+                    if abs(rotate_deg) > 1e-3:
+                        # 45-degree rotated matplotlib labels (ha='right') hang diagonally down-left from the tick
+                        y_bot = min(y_bot, y_top + max(48.0, 0.72 * (x_box.y2 - x_box.y1 + 6.0)))
+                        cbox = BBox(
+                            x1=max(0.0, pos - min(0.55 * spacing, 95.0)),
+                            y1=y_top,
+                            x2=min(float(w), pos + min(0.28 * spacing, 38.0)),
+                            y2=y_bot,
+                        )
+                    else:
+                        # Limit height so x-axis title ('Time (Months)') below horizontal tick row isn't included
+                        y_bot = min(y_bot, y_top + max(32.0, 0.55 * (x_box.y2 - x_box.y1 + 6.0)))
+                        cbox = BBox(x1=max(0.0, pos - half_w), y1=y_top, x2=min(float(w), pos + half_w), y2=y_bot)
+                else:
+                    x_right = min(y_box.x2, spine.y_spine_x - 8.0)
+                    x_left = min(x_right - 16.0, max(0.0, y_box.x1 - 6.0))
+                    cbox = BBox(x1=x_left, y1=max(0.0, pos - half_w), x2=x_right, y2=min(float(h), pos + half_w))
+                try:
+                    txt, _conf = self.ocr.read_cell(state.image, cbox, rotate_deg=rotate_deg)  # type: ignore[attr-defined]
+                except TypeError:
+                    txt, _conf = self.ocr.read_cell(state.image, cbox)  # type: ignore[attr-defined]
+                val, has_pct = parse_tick_number(txt)
+                if val is not None:
+                    out_obs.append(TickObservation(px=float(pos), raw_text=txt, parsed_value=val, has_percent=has_pct))
+            return out_obs
+
+        def _score_tick_obs(obs: list[TickObservation], axis: Literal["x", "y"]) -> tuple[int, float]:
+            """Rank candidate tick-observation sets by monotonic RANSAC inlier count and low residual."""
+            if len(obs) < 2:
+                return (len(obs), -999.0)
+            dummy_x = [
+                TickObservation(px=10.0, raw_text="0", parsed_value=0.0),
+                TickObservation(px=110.0, raw_text="100", parsed_value=100.0),
+            ]
+            dummy_y = [
+                TickObservation(px=10.0, raw_text="100", parsed_value=100.0),
+                TickObservation(px=110.0, raw_text="0", parsed_value=0.0),
+            ]
+            cal_test = calibrate_axes(obs, dummy_y) if axis == "x" else calibrate_axes(dummy_x, obs)
+            inliers = cal_test.x_inliers if axis == "x" else cal_test.y_inliers
+            resid = cal_test.x_residual_px if axis == "x" else cal_test.y_residual_px
+            warn_key = "X-axis RANSAC fallback" if axis == "x" else "Y-axis RANSAC fallback"
+            bad_slope = any(warn_key in w for w in cal_test.warnings)
+            eff_inliers = 0 if bad_slope else inliers
+            return (eff_inliers, -float(resid))
+
+        x_iso = _read_isolated_ticks(ref_x, "x", rotate_deg=0.0)
+        y_iso = _read_isolated_ticks(ref_y, "y", rotate_deg=0.0)
+
+        # If horizontal isolated x-ticks didn't cleanly calibrate most spines (e.g., 45-deg rotated tick labels!),
+        # also test -45 deg rotated CRNN + standard DBNet read_crop and keep the highest-inlier calibration set.
+        best_x = x_iso
+        best_x_score = _score_tick_obs(x_iso, "x")
+        if best_x_score[0] < max(2, len(ref_x) - 1) or best_x_score[1] < -2.0:
+            x_cands: list[list[TickObservation]] = []
+            if has_read_cell and len(ref_x) >= 2:
+                x_cands.append(_read_isolated_ticks(ref_x, "x", rotate_deg=-45.0))
+                x_cands.append(_read_isolated_ticks(ref_x, "x", rotate_deg=45.0))
+            x_tokens = self.ocr.read_crop(state.image, x_box)
+            x_cands.append(_pair_ticks_with_ocr(ref_x, x_tokens, axis="x"))
+            for cand in x_cands:
+                sc = _score_tick_obs(cand, "x")
+                if sc > best_x_score:
+                    best_x = cand
+                    best_x_score = sc
+        state.x_ticks_obs = best_x
+
+        best_y = y_iso
+        best_y_score = _score_tick_obs(y_iso, "y")
+        if best_y_score[0] < max(2, len(ref_y) - 1) or best_y_score[1] < -2.0:
+            y_tokens = self.ocr.read_crop(state.image, y_box)
+            y_crop_obs = _pair_ticks_with_ocr(ref_y, y_tokens, axis="y")
+            if _score_tick_obs(y_crop_obs, "y") > best_y_score:
+                best_y = y_crop_obs
+        state.y_ticks_obs = best_y
 
         if len(state.x_ticks_obs) >= 2 and len(state.y_ticks_obs) >= 2:
             state.calibration = calibrate_axes(state.x_ticks_obs, state.y_ticks_obs)
@@ -860,27 +953,166 @@ class KMDigitizePipeline:
                 warnings=["Fallback uncalibrated axes"],
             )
 
-        # Auto-detect non-zero start time (landmark or age axis) from minimum calibrated x-tick
-        if state.x_ticks_obs:
+        # Auto-detect non-zero start time (landmark or age axis) using BOTH axis origin (spine.y_spine_x)
+        # and leftmost tick spine, so missing OCR/detection on the corner '0' tick never shifts start_time to tick #2!
+        if state.calibration is not None and state.calibration.x_residual_px < 10.0 and ref_x:
+            sorted_rx = sorted(ref_x)
+            left_px = min(float(spine.y_spine_x), float(sorted_rx[0]))
+            t_arr, _ = state.calibration.px_to_data(
+                np.asarray([left_px] + sorted_rx, dtype=np.float64), np.zeros(len(sorted_rx) + 1)
+            )
+            origin_t = float(t_arr[0])
+            step_t = float(np.median(np.diff(t_arr[1:]))) if len(t_arr) >= 3 else 1.0
+            if origin_t > max(0.5, 0.25 * max(step_t, 1e-6)):
+                state.start_time = (
+                    float(round(origin_t)) if abs(origin_t - round(origin_t)) < 0.08 * abs(origin_t) else round(origin_t, 3)
+                )
+        elif state.x_ticks_obs and not ref_x:
             min_xt = min(float(o.parsed_value) for o in state.x_ticks_obs if o.parsed_value is not None)
             if min_xt > 1e-3:
                 state.start_time = min_xt
 
-        # Parse structured risk table if present
+        # Parse structured risk table if present: use row-projection + per-column cell OCR when read_cell exists
+        # (prevents DBNet from merging wide 6-17 column risk rows into a single mashed string!)
         if state.layout.risk_table_box is not None and state.x_ticks_obs:
-            rt_tokens = self.ocr.read_crop(state.image, state.layout.risk_table_box)
-            tick_xs = [o.px for o in state.x_ticks_obs]
-            tick_vs = [float(o.parsed_value) for o in state.x_ticks_obs if o.parsed_value is not None]
+            # Include all detected x_tick_spines mapped through the clean calibration (even if 1 tick failed OCR!)
+            # Also prepend axis origin (t=0) if Stage 1 missed the corner tick at y_spine_x!
+            if ref_x and state.calibration is not None and state.calibration.x_residual_px < 10.0:
+                tick_xs = sorted(ref_x)
+                if len(tick_xs) >= 2:
+                    med_dx = float(np.median(np.diff(tick_xs)))
+                    if tick_xs[0] - spine.y_spine_x > 0.65 * med_dx:
+                        tick_xs = [float(spine.y_spine_x)] + tick_xs
+                t_vals_arr, _ = state.calibration.px_to_data(np.asarray(tick_xs, dtype=np.float64), np.zeros(len(tick_xs)))
+                # Snap near-integer tick values cleanly (e.g. 11.98 -> 12.0)
+                tick_vs = [
+                    float(round(tv)) if abs(tv - round(tv)) < 0.08 * max(1.0, abs(tv)) else round(float(tv), 3)
+                    for tv in t_vals_arr.tolist()
+                ]
+            else:
+                tick_xs = [o.px for o in state.x_ticks_obs]
+                tick_vs = [float(o.parsed_value) for o in state.x_ticks_obs if o.parsed_value is not None]
+
+            rt_box = state.layout.risk_table_box
             if len(tick_xs) == len(tick_vs) and tick_vs:
-                state.risk_table = parse_risk_table_tokens(
-                    rt_tokens,
-                    tick_x_positions=tick_xs,
-                    tick_values=tick_vs,
-                    panel_left_x=panel.x1,
-                )
+                parsed_rt: Optional[ParsedRiskTable] = None
+                if has_read_cell and len(tick_xs) >= 2:
+                    rt_tokens = self._read_risk_table_cells(state.image, rt_box, tick_xs, panel.x1)
+                    if rt_tokens:
+                        parsed_rt = parse_risk_table_tokens(
+                            rt_tokens,
+                            tick_x_positions=tick_xs,
+                            tick_values=tick_vs,
+                            panel_left_x=panel.x1,
+                        )
+                # Fall back to standard DBNet read_crop whenever cell segmentation yielded 0 numeric rows
+                if parsed_rt is None or not parsed_rt.n_risk_matrix:
+                    rt_tokens_fb = self.ocr.read_crop(state.image, rt_box)
+                    parsed_rt = parse_risk_table_tokens(
+                        rt_tokens_fb,
+                        tick_x_positions=tick_xs,
+                        tick_values=tick_vs,
+                        panel_left_x=panel.x1,
+                    )
+                state.risk_table = parsed_rt
                 state.warnings.extend(state.risk_table.warnings)
                 if any("review manually" in w or "check OCR" in w for w in state.risk_table.warnings):
                     state.needs_review = True
+
+    def _read_risk_table_cells(
+        self,
+        img: Image.Image,
+        rt_box: BBox,
+        tick_xs: list[float],
+        panel_left_x: float,
+    ) -> list[OCRToken]:
+        """Segment risk table into horizontal text rows via 1D ink projection and OCR each (row, col) cell."""
+        dx = float(np.median(np.diff(sorted(tick_xs)))) if len(tick_xs) >= 2 else 80.0
+        half_col = max(10.0, min(0.42 * dx, 48.0))
+
+        # Expand horizontal crop slightly to cover leftmost/rightmost x-tick columns if Stage 1 rt_box clipped an edge
+        x1 = max(0, int(np.floor(min(rt_box.x1, min(tick_xs) - half_col))))
+        y1 = max(0, int(np.floor(rt_box.y1 - 3.0)))
+        x2 = min(img.width, int(np.ceil(max(rt_box.x2, max(tick_xs) + half_col))))
+        y2 = min(img.height, int(np.ceil(rt_box.y2 + 3.0)))
+        if x2 - x1 < 20 or y2 - y1 < 12:
+            return []
+
+        sub = np.asarray(img.crop((x1, y1, x2, y2)).convert("RGB"), dtype=np.float32)
+        # Estimate row background per-row (handles alternating shaded Excel/JCO risk-table rows!)
+        row_bg = np.median(sub, axis=1, keepdims=True)
+        ink = np.linalg.norm(sub - row_bg, axis=2) > 45.0
+        # Mask out tall vertical table gridlines (>55% of table height dark) so boxed tables split cleanly into rows!
+        col_frac = ink.mean(axis=0)
+        ink_no_vlines = ink.copy()
+        ink_no_vlines[:, col_frac > 0.55] = False
+        # Restrict row projection to the numeric columns region (avoids wrapped left-margin labels merging rows!)
+        num_c0 = max(0, int(np.floor(min(tick_xs) - half_col)) - x1)
+        num_c1 = min(sub.shape[1], int(np.ceil(max(tick_xs) + half_col)) - x1)
+        proj_ink = ink_no_vlines[:, num_c0:num_c1] if num_c1 - num_c0 >= 20 else ink_no_vlines
+        # Ignore full-width horizontal border lines (>60% of row width dark)
+        row_frac = proj_ink.mean(axis=1)
+        text_row_mask = (row_frac > 0.012) & (row_frac < 0.60)
+
+        # Find contiguous vertical text bands (rows), merging only 1px intra-glyph breaks so tight 4-row tables stay split!
+        bands: list[tuple[int, int]] = []
+        in_band = False
+        b_start = 0
+        for r_i, flag in enumerate(text_row_mask.tolist()):
+            if flag and not in_band:
+                in_band = True
+                b_start = r_i
+            elif not flag and in_band:
+                in_band = False
+                if r_i - b_start >= 5:
+                    if bands and b_start - bands[-1][1] <= 1:
+                        bands[-1] = (bands[-1][0], r_i)
+                    else:
+                        bands.append((b_start, r_i))
+        if in_band and len(text_row_mask) - b_start >= 5:
+            bands.append((b_start, len(text_row_mask)))
+
+        if not bands:
+            return []
+
+        tokens: list[OCRToken] = []
+
+        for r0, r1 in bands:
+            ry1 = float(y1 + max(0, r0 - 2))
+            ry2 = float(y1 + min(y2 - y1, r1 + 2))
+            if ry2 - ry1 < 4.0:
+                continue
+
+            # 1. Left-margin arm label cell (if present to the left of first tick column)
+            lbl_x2 = min(panel_left_x - 4.0, tick_xs[0] - 0.35 * dx)
+            if lbl_x2 - x1 >= 14.0:
+                lbox = BBox(x1=float(x1), y1=ry1, x2=float(lbl_x2), y2=ry2)
+                ltxt, lconf = self.ocr.read_cell(img, lbox)  # type: ignore[attr-defined]
+                if ltxt:
+                    tokens.append(OCRToken(text=ltxt, box=lbox, confidence=lconf))
+
+            # 2. Each x-tick column cell (strict bounds check prevents BBox ValidationError on clipped edges)
+            for tx in tick_xs:
+                cx1 = max(float(x1), tx - half_col)
+                cx2 = min(float(x2), tx + half_col)
+                if cx2 - cx1 < 4.0:
+                    continue
+                cbox = BBox(x1=cx1, y1=ry1, x2=cx2, y2=ry2)
+                txt, conf = self.ocr.read_cell(img, cbox)  # type: ignore[attr-defined]
+                if txt:
+                    tokens.append(OCRToken(text=txt, box=cbox, confidence=conf))
+
+            # 3. Optional interleaved midpoint cells between ticks (NEJM/Stata '(events)')
+            for j in range(len(tick_xs) - 1):
+                mx1 = max(float(x1), tick_xs[j] + 0.30 * dx)
+                mx2 = min(float(x2), tick_xs[j + 1] - 0.30 * dx)
+                if mx2 - mx1 >= 14.0:
+                    mbox = BBox(x1=mx1, y1=ry1, x2=mx2, y2=ry2)
+                    mtxt, mconf = self.ocr.read_cell(img, mbox)  # type: ignore[attr-defined]
+                    if mtxt and "(" in mtxt and ")" in mtxt:
+                        tokens.append(OCRToken(text=mtxt, box=mbox, confidence=mconf))
+
+        return tokens
 
     def _decode_stage3_output(
         self,
@@ -999,7 +1231,12 @@ class KMDigitizePipeline:
 
         swatches = state.layout.legend_swatches
         n_risk_rows = len(state.risk_table.n_risk_matrix) if (state.risk_table and state.risk_table.n_risk_matrix) else None
-        n_arms_hint = n_risk_rows if n_risk_rows is not None else (len(swatches) if swatches else None)
+        # Never let a partial 1-row risk-table parse cap Pass-1 embedding discovery to 1 arm!
+        n_arms_hint = (
+            n_risk_rows
+            if (n_risk_rows is not None and n_risk_rows >= 2)
+            else (len(swatches) if len(swatches) >= 2 else None)
+        )
 
         raw_outputs: list[tuple[dict[str, np.ndarray], str, tuple[int, int, int], str, Optional[BBox], Optional[tuple[float, float]]]] = []
 
@@ -1012,8 +1249,31 @@ class KMDigitizePipeline:
         if not use_swatch_first:
             # Primary path: Pass-1 discovery (has_swatch=0, seed_map=0) -> embedding seeds -> Pass-2 seed tracing
             p1_out = self.stage3.run(panel_rgb, swatch_rgb=None, seed_xy=None)
+            p1_prob = np.array(p1_out["all_curves_prob"], dtype=np.float32, copy=True)
+            # Suppress Pass-1 seeding inside in-panel legend boxes and inset clutter boxes
+            # (prevents seeding a spurious curve on a legend swatch drawn inside the plot panel!)
+            orig_h, orig_w = panel_rgb.shape[:2]
+            dec_h, dec_w = p1_prob.shape[:2]
+            panel_area = max(1.0, float(orig_w * orig_h))
+            suppress_boxes: list[BBox] = []
+            if state.layout.legend_box is not None:
+                suppress_boxes.append(state.layout.legend_box)
+            suppress_boxes.extend(state.layout.inset_boxes)
+            for sbox in suppress_boxes:
+                ix1 = max(0.0, sbox.x1 - crop_x0)
+                iy1 = max(0.0, sbox.y1 - crop_y0)
+                ix2 = min(float(orig_w), sbox.x2 - crop_x0)
+                iy2 = min(float(orig_h), sbox.y2 - crop_y0)
+                if ix2 > ix1 and iy2 > iy1:
+                    ov_area = (ix2 - ix1) * (iy2 - iy1)
+                    if ov_area < 0.45 * panel_area:
+                        dx1 = max(0, int(np.floor(ix1 * dec_w / max(orig_w, 1))))
+                        dy1 = max(0, int(np.floor(iy1 * dec_h / max(orig_h, 1))))
+                        dx2 = min(dec_w, int(np.ceil(ix2 * dec_w / max(orig_w, 1))))
+                        dy2 = min(dec_h, int(np.ceil(iy2 * dec_h / max(orig_h, 1))))
+                        p1_prob[dy1:dy2, dx1:dx2] = 0.0
             seeds = propose_arm_seeds_from_pass1(
-                all_curves_prob=p1_out["all_curves_prob"],
+                all_curves_prob=p1_prob,
                 inst_embed=p1_out["inst_embed"],
                 n_arms_hint=n_arms_hint,
             )

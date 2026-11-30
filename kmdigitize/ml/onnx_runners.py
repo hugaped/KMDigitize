@@ -231,41 +231,135 @@ class Stage1OnnxDetector:
 def pack_stage1_detections(
     detections: list[LayoutDetection], orig_w: int, orig_h: int
 ) -> Stage1LayoutResult:
-    """Organize flat Stage 1 detections into a structured ``Stage1LayoutResult``."""
+    """Organize flat Stage 1 detections into a panel-scoped ``Stage1LayoutResult``."""
     warnings: list[str] = []
 
-    def _best(cls_name: str) -> Optional[BBox]:
-        cands = [d for d in detections if d.cls_name == cls_name]
-        if not cands:
-            return None
-        return max(cands, key=lambda d: d.confidence).box
-
-    panel = _best("plot_panel")
-    if panel is None:
+    panels = [d for d in detections if d.cls_name == "plot_panel"]
+    if len(panels) > 1:
+        warnings.append(
+            f"Detected {len(panels)} plot panels — digitizing the highest-confidence panel; "
+            "pass crop_box_frac to select another panel."
+        )
+    if panels:
+        panel = max(panels, key=lambda d: d.confidence).box
+    else:
         warnings.append("Stage 1 did not detect plot_panel — using conservative central fallback box.")
         panel = BBox(x1=0.12 * orig_w, y1=0.08 * orig_h, x2=0.95 * orig_w, y2=0.72 * orig_h)
 
-    swatches = [
-        d.box for d in sorted((d for d in detections if d.cls_name == "legend_swatch"), key=lambda d: (d.box.y1, d.box.x1))
-    ]
-    insets = [d.box for d in detections if d.cls_name == "inset_clutter"]
+    pw = max(panel.width, 1.0)
+    ph = max(panel.height, 1.0)
+    multi_panel = len(panels) > 1
 
+    def _x_overlap_frac(b: BBox) -> float:
+        ov = max(0.0, min(b.x2, panel.x2) - max(b.x1, panel.x1))
+        return ov / max(min(b.width, pw), 1.0)
+
+    def _y_overlap_frac(b: BBox) -> float:
+        ov = max(0.0, min(b.y2, panel.y2) - max(b.y1, panel.y1))
+        return ov / max(min(b.height, ph), 1.0)
+
+    def _best_for_panel(cls_name: str) -> Optional[BBox]:
+        cands = [d for d in detections if d.cls_name == cls_name]
+        if not cands:
+            return None
+        if not multi_panel and len(cands) == 1:
+            return cands[0].box
+
+        scored: list[tuple[float, LayoutDetection]] = []
+        for d in cands:
+            b = d.box
+            bx = 0.5 * (b.x1 + b.x2)
+            by = 0.5 * (b.y1 + b.y2)
+            if cls_name == "x_axis_region":
+                if _x_overlap_frac(b) < 0.25 or by < panel.y1 or by > panel.y2 + max(90.0, 0.45 * ph):
+                    continue
+                dist = abs(by - panel.y2) / ph
+                scored.append((_x_overlap_frac(b) - 0.8 * dist + 0.3 * d.confidence, d))
+            elif cls_name == "y_axis_region":
+                if _y_overlap_frac(b) < 0.25 or bx > panel.x2 or bx < panel.x1 - max(140.0, 0.45 * pw):
+                    continue
+                dist = abs(bx - panel.x1) / pw
+                scored.append((_y_overlap_frac(b) - 0.8 * dist + 0.3 * d.confidence, d))
+            elif cls_name == "risk_table_box":
+                if _x_overlap_frac(b) < 0.20 or b.y2 < panel.y1 + 0.4 * ph or b.y1 > panel.y2 + max(180.0, 0.85 * ph):
+                    continue
+                dist = max(0.0, b.y1 - panel.y2) / ph
+                scored.append((_x_overlap_frac(b) - 0.7 * dist + 0.3 * d.confidence, d))
+            elif cls_name == "legend_box":
+                if bx < panel.x1 - 0.40 * pw or bx > panel.x2 + 0.65 * pw or by < panel.y1 - 0.45 * ph or by > panel.y2 + 0.45 * ph:
+                    continue
+                scored.append((d.confidence, d))
+            else:
+                scored.append((d.confidence, d))
+
+        if scored:
+            return max(scored, key=lambda pair: pair[0])[1].box
+        if multi_panel:
+            return None
+        return max(cands, key=lambda d: d.confidence).box
+
+    x_axis_box = _best_for_panel("x_axis_region")
+    y_axis_box = _best_for_panel("y_axis_region")
+    legend_box = _best_for_panel("legend_box")
+    risk_table_box = _best_for_panel("risk_table_box")
+
+    # Scope swatches, insets, and tick spines to the selected plot_panel
+    swatches = [
+        d.box
+        for d in sorted((d for d in detections if d.cls_name == "legend_swatch"), key=lambda d: (d.box.y1, d.box.x1))
+        if (
+            not multi_panel
+            or (
+                panel.x1 - 0.40 * pw <= 0.5 * (d.box.x1 + d.box.x2) <= panel.x2 + 0.65 * pw
+                and panel.y1 - 0.45 * ph <= 0.5 * (d.box.y1 + d.box.y2) <= panel.y2 + 0.45 * ph
+            )
+        )
+    ]
+    insets = [
+        d.box
+        for d in detections
+        if d.cls_name == "inset_clutter"
+        and (
+            not multi_panel
+            or (
+                d.box.x2 >= panel.x1 - 10.0
+                and d.box.x1 <= panel.x2 + 10.0
+                and d.box.y2 >= panel.y1 - 10.0
+                and d.box.y1 <= panel.y2 + 10.0
+            )
+        )
+    ]
+
+    x_tol_y = max(35.0, 0.18 * ph)
+    y_tol_x = max(35.0, 0.18 * pw)
     x_ticks = sorted(
-        [(0.5 * (d.box.x1 + d.box.x2), 0.5 * (d.box.y1 + d.box.y2)) for d in detections if d.cls_name == "x_tick_spine"],
+        [
+            (0.5 * (d.box.x1 + d.box.x2), 0.5 * (d.box.y1 + d.box.y2))
+            for d in detections
+            if d.cls_name == "x_tick_spine"
+            and (panel.x1 - 28.0 <= 0.5 * (d.box.x1 + d.box.x2) <= panel.x2 + 28.0)
+            and abs(0.5 * (d.box.y1 + d.box.y2) - panel.y2) <= x_tol_y
+        ],
         key=lambda p: p[0],
     )
     y_ticks = sorted(
-        [(0.5 * (d.box.x1 + d.box.x2), 0.5 * (d.box.y1 + d.box.y2)) for d in detections if d.cls_name == "y_tick_spine"],
+        [
+            (0.5 * (d.box.x1 + d.box.x2), 0.5 * (d.box.y1 + d.box.y2))
+            for d in detections
+            if d.cls_name == "y_tick_spine"
+            and (panel.y1 - 28.0 <= 0.5 * (d.box.y1 + d.box.y2) <= panel.y2 + 28.0)
+            and abs(0.5 * (d.box.x1 + d.box.x2) - panel.x1) <= y_tol_x
+        ],
         key=lambda p: p[1],
     )
 
     return Stage1LayoutResult(
         plot_panel=panel,
-        x_axis_region=_best("x_axis_region"),
-        y_axis_region=_best("y_axis_region"),
-        legend_box=_best("legend_box"),
+        x_axis_region=x_axis_box,
+        y_axis_region=y_axis_box,
+        legend_box=legend_box,
         legend_swatches=swatches,
-        risk_table_box=_best("risk_table_box"),
+        risk_table_box=risk_table_box,
         inset_boxes=insets,
         x_tick_spines=x_ticks,
         y_tick_spines=y_ticks,

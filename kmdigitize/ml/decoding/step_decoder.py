@@ -188,11 +188,30 @@ def decode_monotonic_step_curve(
     if steps_px and steps_px[-1][0] < float(x1):
         steps_px.append((float(x1), steps_px[-1][1]))
 
-    # Predictive uncertainty flagging (columns with wide/multimodal y posterior -> likely occlusion/crossing!)
-    mean_y = np.sum(p * y_grid[:, None], axis=0)
-    var_y = np.sum(p * ((y_grid[:, None] - mean_y[None, :]) ** 2), axis=0)
-    std_y = np.sqrt(np.maximum(var_y, 0.0))
-    uncertain_cols = [int(c) for c in range(x0, x1 + 1) if std_y[c] > uncertainty_std_thresh_px]
+    # Predictive uncertainty flagging: measure probability mass OUTSIDE +-6 px of the decoded curve
+    # (unlike global 512-bin std, this ignores harmless 0.1% background softmax floor and flags true
+    # multimodal crossings/occlusions cleanly, allowing full-res plateau refinement on clean segments!)
+    uncertain_cols: list[int] = []
+    # Also compute local window std inside +-15 px as a secondary check for wide blurred unimodal peaks
+    for offset in range(span_w):
+        c = x0 + offset
+        yc = int(round(y_sub[c]))
+        lo_u = max(0, yc - 6)
+        hi_u = min(H, yc + 7)
+        in_band_mass = float(np.sum(p[lo_u:hi_u, c]))
+        if (1.0 - in_band_mass) > 0.35:
+            uncertain_cols.append(int(c))
+        else:
+            lo_s = max(0, yc - 15)
+            hi_s = min(H, yc + 16)
+            sub_p = p[lo_s:hi_s, c]
+            s_tot = float(np.sum(sub_p))
+            if s_tot > 1e-6:
+                g_sub = y_grid[lo_s:hi_s]
+                mu = float(np.sum(sub_p * g_sub) / s_tot)
+                sd = float(np.sqrt(max(0.0, np.sum(sub_p * (g_sub - mu) ** 2) / s_tot)))
+                if sd > uncertainty_std_thresh_px:
+                    uncertain_cols.append(int(c))
 
     return DecodedArmCurve(
         steps_px=steps_px,

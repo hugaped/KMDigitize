@@ -489,3 +489,90 @@ def test_pass1_deduplication_and_legend_color_matching() -> None:
     _match_traced_arms_to_legend(deduped, im, swatches, leg_toks)
     lbls = {a.label: a.n_init_hint for a in deduped}
     assert lbls == {"Treatment (n=150)": 150, "Control (n=145)": 145}
+
+
+def test_ocr_tick_punctuation_local_uncertainty_and_partial_dup() -> None:
+    """Verify tick punctuation stripping, 512-bin local uncertainty, and partial-jump arm deduplication."""
+    from kmdigitize.ml.stage2_ocr.calibration import parse_tick_number
+    from kmdigitize.pipeline import ExtractedArm, _deduplicate_extracted_arms
+
+    # 1. Tick-stroke OCR punctuation artifacts ('100 :', '50 -', '0.5 |') parse cleanly
+    assert parse_tick_number("100 :") == (100.0, False)
+    assert parse_tick_number("50 -") == (50.0, False)
+    assert parse_tick_number("75% :") == (75.0, True)
+
+    # 2. Sharp 512-bin softmax peak with tiny 0.1% uniform tail floor must NOT be flagged uncertain
+    H, W = 512, 40
+    y_grid = np.arange(H, dtype=np.float64)[:, None]
+    col_p = np.repeat(np.exp(-0.5 * ((y_grid - 120.0) / 1.2) ** 2) + 1e-4, W, axis=1)
+    col_p /= col_p.sum(axis=0, keepdims=True)
+    # Make columns 20..24 genuinely bimodal (two equal peaks 50px apart)
+    bimodal = np.exp(-0.5 * ((y_grid - 120.0) / 1.2) ** 2) + np.exp(-0.5 * ((y_grid - 170.0) / 1.2) ** 2)
+    col_p[:, 20:25] = bimodal / bimodal.sum(axis=0, keepdims=True)
+    dec = decode_monotonic_step_curve(col_p, exist_prob=np.ones(W), curve_type="survival")
+    assert all(c in dec.uncertainty_cols for c in range(20, 25))
+    assert len(dec.uncertainty_cols) == 5
+
+    # 3. Partial-jump duplicate trace (>= 65% of shared columns within 4px, jumps at end) gets deduplicated
+    act = np.ones(100, dtype=bool)
+    y_clean = np.full(100, 40.0)
+    y_jump = np.full(100, 40.5)
+    y_jump[80:] = 200.0  # Jumps wildly at tail -> large global MAE, yet 80% identical!
+    arms = [
+        ExtractedArm(
+            arm_id=0, label="Arm 1", steps_px=[(0.0, 40.0), (99.0, 40.0)],
+            times=np.array([0.0, 10.0]), values=np.array([0.9, 0.9]),
+            prompt_source="pass1_seed", uncertainty_fraction=0.02,
+            decoded=DecodedArmCurve([(0.0, 40.0)], y_clean, act, [], dec_h=256),
+        ),
+        ExtractedArm(
+            arm_id=1, label="Arm 2", steps_px=[(0.0, 40.5), (99.0, 200.0)],
+            times=np.array([0.0, 10.0]), values=np.array([0.9, 0.2]),
+            prompt_source="pass1_seed", uncertainty_fraction=0.35,
+            decoded=DecodedArmCurve([(0.0, 40.5)], y_jump, act, [], dec_h=256),
+        ),
+    ]
+    deduped, n_dropped = _deduplicate_extracted_arms(arms)
+    assert n_dropped == 1 and len(deduped) == 1 and deduped[0].uncertainty_fraction == 0.02
+
+
+def test_large_n_low_incidence_ipd_and_multipanel_stage1_scoping() -> None:
+    """Verify normalized tick_prior on N=17,662 cuminc (0-0.01) vaccine trials and multi-panel Stage 1 scoping."""
+    from kmdigitize.ml.onnx_runners import LayoutDetection, pack_stage1_detections
+
+    # 1. Large-N low-incidence cumulative incidence (NEJM AZD1222 scale: N=17,662, 1% incidence, sparse fused ticks)
+    times = np.linspace(15.0, 125.0, 25)
+    cuminc = np.linspace(0.0, 0.010, 25)
+    cens_ticks = np.linspace(18.0, 122.0, 40)
+    res = reconstruct_ipd_constrained(
+        times=times,
+        survival=cuminc,
+        risk_times=[15.0, 45.0, 75.0, 105.0],
+        n_risk=[17662, 12210, 4545, 316],
+        censor_times=cens_ticks,
+        curve_type="cuminc",
+        y_scale="proportion",
+        start_time=15.0,
+    )
+    assert res.risk_table_mae == 0.0
+    assert res.km_mae < 0.002, f"Unnormalized tick_prior distorted low-incidence KM curve: MAE={res.km_mae:.4f}"
+    n_events = int(res.ipd["status"].sum())
+    assert 60 <= n_events <= 220, f"Unexpected event count on 1% incidence N=17,662 cohort: {n_events}"
+
+    # 2. Multi-panel Stage 1 scoping: Panel A (left) must NOT absorb Panel B's (right) risk table or ticks
+    dets = [
+        LayoutDetection(0, "plot_panel", BBox(x1=50, y1=40, x2=350, y2=300), 0.95),
+        LayoutDetection(0, "plot_panel", BBox(x1=450, y1=40, x2=750, y2=300), 0.85),
+        LayoutDetection(5, "risk_table_box", BBox(x1=50, y1=340, x2=350, y2=420), 0.80),
+        LayoutDetection(5, "risk_table_box", BBox(x1=450, y1=340, x2=750, y2=420), 0.96),
+        LayoutDetection(7, "x_tick_spine", BBox(x1=55, y1=296, x2=65, y2=304), 0.90),
+        LayoutDetection(7, "x_tick_spine", BBox(x1=335, y1=296, x2=345, y2=304), 0.90),
+        LayoutDetection(7, "x_tick_spine", BBox(x1=460, y1=296, x2=470, y2=304), 0.98),
+        LayoutDetection(8, "y_tick_spine", BBox(x1=46, y1=60, x2=54, y2=70), 0.90),
+        LayoutDetection(8, "y_tick_spine", BBox(x1=446, y1=60, x2=454, y2=70), 0.98),
+    ]
+    packed = pack_stage1_detections(dets, orig_w=800, orig_h=500)
+    assert packed.plot_panel.x1 == 50.0
+    assert packed.risk_table_box is not None and packed.risk_table_box.x1 == 50.0
+    assert len(packed.x_tick_spines) == 2 and all(tx < 400.0 for tx, _ in packed.x_tick_spines)
+    assert len(packed.y_tick_spines) == 1 and packed.y_tick_spines[0][0] < 100.0
