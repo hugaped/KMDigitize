@@ -1002,6 +1002,34 @@ class KMDigitizePipeline:
         if len(state.x_ticks_obs) >= 2 and len(state.y_ticks_obs) >= 2:
             state.calibration = calibrate_axes(state.x_ticks_obs, state.y_ticks_obs)
             state.warnings.extend(state.calibration.warnings)
+            # Filter rejected non-monotonic / outlier OCR misreads (e.g. '3, 2, 15, 18, 2' -> '3, 15, 18')
+            # so displayed calibration dots & editable tick tables stay strictly monotonic!
+            x_fb = any("X-axis RANSAC fallback" in w for w in state.calibration.warnings)
+            if (
+                not x_fb
+                and len(state.calibration.x_inlier_mask) == len(state.x_ticks_obs)
+                and sum(state.calibration.x_inlier_mask) >= 2
+            ):
+                dropped_x = [o for o, ok in zip(state.x_ticks_obs, state.calibration.x_inlier_mask) if not ok]
+                if dropped_x:
+                    state.x_ticks_obs = [o for o, ok in zip(state.x_ticks_obs, state.calibration.x_inlier_mask) if ok]
+                    state.warnings.append(
+                        f"Filtered {len(dropped_x)} non-monotonic / outlier x-tick OCR reading(s): "
+                        + ", ".join(repr(o.raw_text) for o in dropped_x)
+                    )
+            y_fb = any("Y-axis RANSAC fallback" in w for w in state.calibration.warnings)
+            if (
+                not y_fb
+                and len(state.calibration.y_inlier_mask) == len(state.y_ticks_obs)
+                and sum(state.calibration.y_inlier_mask) >= 2
+            ):
+                dropped_y = [o for o, ok in zip(state.y_ticks_obs, state.calibration.y_inlier_mask) if not ok]
+                if dropped_y:
+                    state.y_ticks_obs = [o for o, ok in zip(state.y_ticks_obs, state.calibration.y_inlier_mask) if ok]
+                    state.warnings.append(
+                        f"Filtered {len(dropped_y)} non-monotonic / outlier y-tick OCR reading(s): "
+                        + ", ".join(repr(o.raw_text) for o in dropped_y)
+                    )
             if state.calibration.x_residual_px > 1.5 or state.calibration.y_residual_px > 1.5:
                 state.needs_review = True
         else:
@@ -1751,8 +1779,18 @@ class KMDigitizePipeline:
         return state
 
 
-def render_qc_overlay(state: DigitizationState) -> Image.Image:
-    """Render closed-loop QC overlay re-plotting digitized & IPD-refitted KM curves over the original figure."""
+def render_qc_overlay(
+    state: DigitizationState,
+    show_digitized: bool = True,
+    show_reconstructed: bool = True,
+    show_panel_box: bool = True,
+    show_censor_marks: bool = True,
+) -> Image.Image:
+    """Render closed-loop QC overlay re-plotting digitized & reconstructed IPD curves over the original figure.
+
+    Canvas geometry (figsize, dpi, limits, title, margins) stays strictly identical across all layer
+    toggles so toggling layers on/off in the UI performs an exact pixel-locked A/B comparison.
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -1767,7 +1805,7 @@ def render_qc_overlay(state: DigitizationState) -> Image.Image:
 
     palette = ["#E63946", "#1D3557", "#2A9D8F", "#F4A261", "#7B2CBF", "#264653"]
     refit_styles = ["--", "-.", ":", (0, (5, 2, 1, 2)), (0, (3, 1, 1, 1)), "--"]
-    if state.layout is not None:
+    if show_panel_box and state.layout is not None:
         p = state.layout.plot_panel
         ax.add_patch(
             plt.Rectangle((p.x1, p.y1), p.width, p.height, fill=False, edgecolor="#00B4D8", linewidth=1.2, linestyle=":")
@@ -1784,17 +1822,17 @@ def render_qc_overlay(state: DigitizationState) -> Image.Image:
         style_by_arm_id[arm.arm_id] = refit_styles[idx % len(refit_styles)]
         m = match_by_arm.get(arm.arm_id)
         disp_lbl = m.arm_label if m is not None else arm.label
-        if arm.steps_px:
+        if show_digitized and arm.steps_px:
             xs = [pt[0] for pt in arm.steps_px]
             ys = [pt[1] for pt in arm.steps_px]
             ax.step(xs, ys, where="post", color=col, linewidth=2.6, alpha=0.65, label=f"Digitized: {disp_lbl}")
-        if arm.censor_px:
+        if show_digitized and show_censor_marks and arm.censor_px:
             cxs = [pt[0] for pt in arm.censor_px]
             cys = [pt[1] for pt in arm.censor_px]
             ax.scatter(cxs, cys, marker="+", s=34, color=col, linewidths=1.2, zorder=5)
 
-    # Overlay re-fitted IPD Kaplan-Meier curves in matching arm colours with distinct dashed/dash-dot styles!
-    if state.calibration is not None and state.arm_results_constrained:
+    # Overlay Reconstructed IPD Kaplan-Meier curves in matching arm colours with distinct dashed/dash-dot styles!
+    if show_reconstructed and state.calibration is not None and state.arm_results_constrained:
         y_scale = "proportion" if state.source_kind == "vector_pdf" else state.calibration.y_scale
         for idx, res in enumerate(state.arm_results_constrained):
             km = fit_kaplan_meier(res.ipd["time"].to_numpy(), res.ipd["status"].to_numpy(), start_time=state.start_time)
@@ -1806,7 +1844,6 @@ def render_qc_overlay(state: DigitizationState) -> Image.Image:
             px_x, px_y = state.calibration.data_to_px(kt, ky)
             arm_col = color_by_arm_id.get(res.arm_id, palette[idx % len(palette)])
             arm_ls = style_by_arm_id.get(res.arm_id, refit_styles[idx % len(refit_styles)])
-            # Thin white halo underneath so the colour-matched dashed refit stands out sharply on top of the curve!
             ax.step(px_x, px_y, where="post", color="white", linewidth=2.4, linestyle="-", alpha=0.55, zorder=6)
             ax.step(
                 px_x,
@@ -1823,7 +1860,8 @@ def render_qc_overlay(state: DigitizationState) -> Image.Image:
     status_tag = "NEEDS REVIEW" if state.needs_review else "OK"
     title = f"KMDigitize QC [{state.source_kind} | {state.curve_type} | {status_tag}]"
     ax.set_title(title, fontsize=10, pad=6)
-    if state.extracted_arms:
+    handles, _labels = ax.get_legend_handles_labels()
+    if handles:
         ax.legend(loc="upper right", fontsize=7, framealpha=0.8)
 
     fig.tight_layout(pad=0.3)

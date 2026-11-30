@@ -400,3 +400,47 @@ def test_ux_shared_landmarks_crop_seed_calibration_and_invert_hr() -> None:
     row_inv = format_pairwise_row(comp, invert=True)
     assert row_inv["Contrast (Arm vs Ref)"] == "Chemo vs Nivo + Chemo"
     assert row_inv["Cox HR"] == "2.00" and row_inv["95% CI"] == "1.25–4.00"
+
+
+def test_monotonic_x_tick_filtering_and_pixel_locked_qc_layers() -> None:
+    """Verify non-monotonic OCR misreads ('3, 2, 15, 18, 2') are rejected & pixel-locked QC toggles keep identical size."""
+    from kmdigitize.ml.stage2_ocr.calibration import calibrate_axes
+    from kmdigitize.pipeline import render_qc_overlay
+
+    # Exact user-reported failure case: ticks at 3, 12 (read '2'), 15, 18, 21 (read '2')
+    x_obs = [
+        TickObservation(px=130.0, raw_text="3", parsed_value=3.0),
+        TickObservation(px=220.0, raw_text="2", parsed_value=2.0),
+        TickObservation(px=250.0, raw_text="15", parsed_value=15.0),
+        TickObservation(px=280.0, raw_text="18", parsed_value=18.0),
+        TickObservation(px=310.0, raw_text="2", parsed_value=2.0),
+    ]
+    y_obs = [
+        TickObservation(px=40.0, raw_text="100", parsed_value=100.0),
+        TickObservation(px=140.0, raw_text="50", parsed_value=50.0),
+        TickObservation(px=240.0, raw_text="0", parsed_value=0.0),
+    ]
+    cal = calibrate_axes(x_obs, y_obs)
+    assert cal.x_inlier_mask == [True, False, True, True, False]
+    assert cal.x_inliers == 3
+    assert cal.x_residual_px < 0.05
+    # Verify calibrated linear map predicts exact true values (12 and 21!) at the rejected tick pixels
+    t_pred, _ = cal.px_to_data(np.array([220.0, 310.0]), np.array([0.0, 0.0]))
+    assert np.allclose(t_pred, [12.0, 21.0], atol=0.05)
+
+    # Verify toggling QC overlay layers on vs off yields EXACT identical output pixel size (zero scale jump!)
+    img = Image.new("RGB", (340, 220), (255, 255, 255))
+    arm0 = ExtractedArm(
+        arm_id=0, label="Arm 1", steps_px=[(40.0, 40.0), (280.0, 120.0)],
+        times=np.array([0.0, 18.0]), values=np.array([100.0, 60.0]),
+    )
+    state = DigitizationState(
+        source_path=Path("qc.png"),
+        source_kind="raster_ml",
+        image=img,
+        calibration=cal,
+        extracted_arms=[arm0],
+    )
+    im_all = render_qc_overlay(state, show_digitized=True, show_reconstructed=True, show_panel_box=True)
+    im_raw = render_qc_overlay(state, show_digitized=False, show_reconstructed=False, show_panel_box=False)
+    assert im_all.size == im_raw.size, f"QC layer toggle changed image size: {im_all.size} vs {im_raw.size}"

@@ -45,6 +45,8 @@ class AxisCalibration:
     x_inliers: int
     y_inliers: int
     warnings: list[str] = field(default_factory=list)
+    x_inlier_mask: list[bool] = field(default_factory=list)
+    y_inlier_mask: list[bool] = field(default_factory=list)
 
     def px_to_data(self, px_x: np.ndarray | float, px_y: np.ndarray | float) -> tuple[np.ndarray, np.ndarray]:
         t = self.x_slope * np.asarray(px_x, dtype=np.float64) + self.x_intercept
@@ -150,6 +152,40 @@ def _fit_ransac_huber_1d(
         resid_px = np.abs((val_in - intercept) / slope - px_in)
         w = np.where(resid_px <= 1.0, 1.0, 1.0 / np.maximum(resid_px, 1e-6))
 
+    # Enforce strict monotonicity across the final inlier set along increasing px
+    # (prevents OCR digit drops like '3, 2, 15, 18, 2' from ever surviving as inliers!)
+    if not used_fallback and int(best_inliers.sum()) >= 2:
+        in_idx = np.where(best_inliers)[0]
+        order_px = in_idx[np.argsort(px[in_idx])]
+        keep_mono: list[int] = [int(order_px[0])]
+        for idx_k in order_px[1:]:
+            prev_v = float(val[keep_mono[-1]])
+            cur_v = float(val[int(idx_k)])
+            if (cur_v - prev_v) * expected_sign > 1e-9:
+                keep_mono.append(int(idx_k))
+            else:
+                # Drop whichever of the two has larger residual to the fitted line
+                err_prev = abs((prev_v - intercept) / slope - float(px[keep_mono[-1]])) if abs(slope) > 1e-12 else 0.0
+                err_cur = abs((cur_v - intercept) / slope - float(px[int(idx_k)])) if abs(slope) > 1e-12 else 0.0
+                if err_cur < err_prev:
+                    keep_mono[-1] = int(idx_k)
+        if len(keep_mono) >= 2 and len(keep_mono) < int(best_inliers.sum()):
+            new_mask = np.zeros(n, dtype=bool)
+            new_mask[keep_mono] = True
+            best_inliers = new_mask
+            px_in = px[best_inliers]
+            val_in = val[best_inliers]
+            w = np.ones_like(px_in)
+            for _ in range(4):
+                W = np.diag(w)
+                A = np.column_stack([px_in, np.ones_like(px_in)])
+                theta = np.linalg.lstsq(A.T @ W @ A, A.T @ W @ val_in, rcond=None)[0]
+                slope, intercept = float(theta[0]), float(theta[1])
+                if abs(slope) < 1e-12:
+                    break
+                resid_px = np.abs((val_in - intercept) / slope - px_in)
+                w = np.where(resid_px <= 1.0, 1.0, 1.0 / np.maximum(resid_px, 1e-6))
+
     final_resid_px = float(np.mean(np.abs((val_in - intercept) / slope - px_in))) if abs(slope) > 1e-12 else 999.0
     return slope, intercept, final_resid_px, best_inliers, used_fallback
 
@@ -227,4 +263,6 @@ def calibrate_axes(
         x_inliers=x_in,
         y_inliers=y_in,
         warnings=warnings,
+        x_inlier_mask=[bool(b) for b in x_mask.tolist()],
+        y_inlier_mask=[bool(b) for b in y_mask.tolist()],
     )

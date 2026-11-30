@@ -118,12 +118,12 @@ class OfflineOCR:
             arr = np.asarray(sub, dtype=np.float32)
 
         dist = np.linalg.norm(arr - bg[None, None, :], axis=2)
-        ink = dist > 38.0
+        ink = dist > 28.0
         if int(ink.sum()) < 4:
             return "", 0.0
 
         ys, xs = np.where(ink)
-        pad_in = 3
+        pad_in = 4
         tx1 = max(0, int(xs.min()) - pad_in)
         ty1 = max(0, int(ys.min()) - pad_in)
         tx2 = min(sub.width, int(xs.max()) + pad_in + 1)

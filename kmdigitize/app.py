@@ -792,7 +792,8 @@ def _get_exact_seed_picker_component() -> Any:
       }
 
       const eventToImgXY = (e) => {
-        const rect = stage.getBoundingClientRect();
+        // Measure the exact rendered <img> box (excluding any container border) for 1:1 sub-pixel accuracy
+        const rect = img.getBoundingClientRect();
         const fx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(rect.width, 1)));
         const fy = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(rect.height, 1)));
         return {
@@ -902,10 +903,12 @@ def run_streamlit_app() -> None:
             "km_seed_feedback",
             "km_cached_qc_rev",
             "km_cached_qc_img",
+            "km_cached_qc_layers",
             "km_cached_zip_rev",
             "km_cached_zip_bundle",
             "km_cached_seed_base_rev",
             "km_cached_seed_base_img",
+            "km_cached_seed_base_uri",
         ):
             st.session_state.pop(k, None)
         st.session_state["km_crop_frac"] = None
@@ -1329,23 +1332,36 @@ def run_streamlit_app() -> None:
             for w in state.warnings:
                 st.warning(w)
 
-    # Always-visible closed-loop QC overlay (cached per state revision so UI clicks never re-render Matplotlib!)
+    # Always-visible pixel-locked closed-loop QC overlay with instant per-layer toggles (exact same size & scale!)
     cur_rev = int(st.session_state.get("km_state_rev", 0))
-    if st.session_state.get("km_cached_qc_rev") != cur_rev or "km_cached_qc_img" not in st.session_state:
-        st.session_state["km_cached_qc_img"] = render_qc_overlay(state)
-        st.session_state["km_cached_qc_rev"] = cur_rev
-    qc_img = st.session_state["km_cached_qc_img"]
-    hide_overlay = st.checkbox(
-        "Hide overlay (peek at raw original figure)",
-        value=False,
-        help="Temporarily hide the Digitized and Reconstructed IPD lines so you can inspect the raw original plot underneath.",
-    )
-    st.image(state.image if hide_overlay else qc_img, use_container_width=True)
-    st.caption(
-        "**How to read this QC plot:** Both traces are plotted **directly on top of the original figure image**. "
-        "Coloured **solid lines** (+ marks) are the **Digitized** curves and censoring ticks; colour-matched **dashed / dash-dot lines** "
-        "(**Reconstructed IPD**) re-plot a standard Kaplan–Meier curve fitted directly to `ipd.csv` — closer overlap (lower MAE) confirms `ipd.csv` faithfully reproduces the published figure."
-    )
+    @st.fragment
+    def _qc_overlay_fragment() -> None:
+        tc1, tc2, tc3, tc4 = st.columns([1.4, 1.6, 1.4, 1.2])
+        show_dig = tc1.checkbox("Digitized curves", value=True, key="qc_layer_dig")
+        show_ipd = tc2.checkbox("Reconstructed IPD", value=True, key="qc_layer_ipd")
+        show_cens = tc3.checkbox("Censoring marks (+)", value=True, key="qc_layer_cens", disabled=not show_dig)
+        show_box = tc4.checkbox("Panel box", value=True, key="qc_layer_box")
+
+        cache_dict = st.session_state.setdefault("km_cached_qc_layers", {})
+        if st.session_state.get("km_cached_qc_rev") != cur_rev:
+            cache_dict.clear()
+            st.session_state["km_cached_qc_rev"] = cur_rev
+        layer_key = (bool(show_dig), bool(show_ipd), bool(show_box), bool(show_cens))
+        if layer_key not in cache_dict:
+            cache_dict[layer_key] = render_qc_overlay(
+                state,
+                show_digitized=bool(show_dig),
+                show_reconstructed=bool(show_ipd),
+                show_panel_box=bool(show_box),
+                show_censor_marks=bool(show_cens),
+            )
+        st.image(cache_dict[layer_key], use_container_width=True)
+        st.caption(
+            "**How to read this QC plot:** Every layer is drawn **directly on top of the original figure image at identical scale**. "
+            "Toggle **Digitized curves**, **Reconstructed IPD**, **Censoring marks (+)**, or **Panel box** off above to compare pixel-for-pixel against the raw underlying lines."
+        )
+
+    _qc_overlay_fragment()
 
     # Execute pending single-click seed trace right here so the button shows greyed-out + progress!
     if st.session_state.get("km_pending_action") == "seed_trace":
@@ -1664,13 +1680,25 @@ def run_streamlit_app() -> None:
             default_sx = float(panel.x1 + 0.55 * panel.width) if panel else img_w * 0.5
             default_sy = float(panel.y1 + 0.50 * panel.height) if panel else img_h * 0.5
 
+            def _on_seed_click() -> None:
+                # Runs BEFORE the fragment body so data.seed_x/y ALWAYS gets the brand-new click (zero 1-click lag!)
+                val = st.session_state.get("km_exact_seed_picker")
+                clicked = (
+                    val.get("clicked_xy")
+                    if isinstance(val, dict)
+                    else getattr(val, "clicked_xy", None)
+                )
+                if isinstance(clicked, dict) and "x" in clicked and "y" in clicked:
+                    st.session_state["km_seed_xy"] = (float(clicked["x"]), float(clicked["y"]))
+                    st.session_state["km_seed_nonce"] = int(st.session_state.get("km_seed_nonce", 0)) + 1
+
             saved_seed = st.session_state.get("km_seed_xy")
             cur_sx = float(saved_seed[0]) if saved_seed else default_sx
             cur_sy = float(saved_seed[1]) if saved_seed else default_sy
 
             try:
                 seed_comp = _get_exact_seed_picker_component()
-                comp_res = seed_comp(
+                seed_comp(
                     data={
                         "img_uri": seed_uri,
                         "img_sig": f"rev_{cur_rev}",
@@ -1680,17 +1708,18 @@ def run_streamlit_app() -> None:
                         "seed_y": cur_sy,
                     },
                     key="km_exact_seed_picker",
-                    on_clicked_xy_change=lambda: None,
+                    on_clicked_xy_change=_on_seed_click,
                 )
-                clicked = getattr(comp_res, "clicked_xy", None)
-                if isinstance(clicked, dict) and "x" in clicked and "y" in clicked:
-                    cx, cy = float(clicked["x"]), float(clicked["y"])
-                    if saved_seed is None or abs(cx - cur_sx) > 0.05 or abs(cy - cur_sy) > 0.05:
-                        st.session_state["km_seed_xy"] = (cx, cy)
-                        st.session_state["km_seed_nonce"] += 1
-                        cur_sx, cur_sy = cx, cy
             except Exception:
                 st.image(render_seed_crosshair_preview(seed_base, cur_sx, cur_sy), use_container_width=True)
+
+            nonce = int(st.session_state.get("km_seed_nonce", 0))
+
+            def _sync_manual_seed() -> None:
+                mx = st.session_state.get(f"seed_x_num_{nonce}")
+                my = st.session_state.get(f"seed_y_num_{nonce}")
+                if mx is not None and my is not None:
+                    st.session_state["km_seed_xy"] = (float(mx), float(my))
 
             sc1, sc2, sc3 = st.columns([1.2, 1.2, 1.8])
             in_sx = sc1.number_input(
@@ -1699,7 +1728,8 @@ def run_streamlit_app() -> None:
                 max_value=float(img_w),
                 value=round(cur_sx, 1),
                 step=1.0,
-                key=f"seed_x_num_{st.session_state['km_seed_nonce']}",
+                key=f"seed_x_num_{nonce}",
+                on_change=_sync_manual_seed,
                 disabled=is_busy,
             )
             in_sy = sc2.number_input(
@@ -1708,7 +1738,8 @@ def run_streamlit_app() -> None:
                 max_value=float(img_h),
                 value=round(cur_sy, 1),
                 step=1.0,
-                key=f"seed_y_num_{st.session_state['km_seed_nonce']}",
+                key=f"seed_y_num_{nonce}",
+                on_change=_sync_manual_seed,
                 disabled=is_busy,
             )
             sc3.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
