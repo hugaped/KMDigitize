@@ -1141,6 +1141,539 @@ def _get_exact_seed_picker_component() -> Any:
     return _SEED_PICKER_COMPONENT
 
 
+_QC_VIEWER_COMPONENT: Any = None
+
+
+def build_qc_viewer_payload(state: DigitizationState, state_rev: int = 0) -> dict[str, Any]:
+    """Build a compact PNG + SVG vector payload for the instant client-side zoomable QC viewer.
+
+    The underlying figure image is encoded ONCE as a compact PNG (~100–250 KB) rather than a
+    multi-megabyte raw RGB JSON matrix, and all overlays are lightweight SVG polylines/markers
+    so layer toggling, zooming, and panning run natively at 60 fps (< 1 ms) in the browser.
+    """
+    from kmdigitize.data_gen.py_generator.simulate_survival import fit_kaplan_meier
+
+    img_rgb = state.image.convert("RGB")
+    w, h = img_rgb.size
+    svg_dashes = ["7,4", "8,3,2,3", "2.5,3", "11,3,3,3", "5,2.5,2,2.5", "7,4"]
+
+    panel_box: Optional[dict[str, float]] = None
+    if state.layout is not None:
+        p = state.layout.plot_panel
+        panel_box = {
+            "x1": round(float(p.x1), 1),
+            "y1": round(float(p.y1), 1),
+            "x2": round(float(p.x2), 1),
+            "y2": round(float(p.y2), 1),
+        }
+
+    color_by_arm_id: dict[int, str] = {}
+    dash_by_arm_id: dict[int, str] = {}
+    digitized: list[dict[str, Any]] = []
+    for idx, arm in enumerate(state.extracted_arms):
+        col = OVERLAY_PALETTE[idx % len(OVERLAY_PALETTE)]
+        dash = svg_dashes[idx % len(svg_dashes)]
+        color_by_arm_id[arm.arm_id] = col
+        dash_by_arm_id[arm.arm_id] = dash
+        disp_lbl = get_arm_display_label(state, arm.arm_id)
+        pts = [[round(float(x), 1), round(float(y), 1)] for x, y in arm.steps_px]
+        cens = [[round(float(x), 1), round(float(y), 1)] for x, y in arm.censor_px]
+        digitized.append(
+            {
+                "label": disp_lbl,
+                "color": col,
+                "points": pts,
+                "censor": cens,
+            }
+        )
+
+    reconstructed: list[dict[str, Any]] = []
+    if state.calibration is not None and state.arm_results_constrained:
+        y_scale = "proportion" if state.source_kind == "vector_pdf" else state.calibration.y_scale
+        for idx, res in enumerate(state.arm_results_constrained):
+            km = fit_kaplan_meier(res.ipd["time"].to_numpy(), res.ipd["status"].to_numpy(), start_time=state.start_time)
+            kt = km["times"]
+            ks = km["survival"]
+            ky = (1.0 - ks) if state.curve_type == "cuminc" else ks
+            if y_scale == "percent":
+                ky = ky * 100.0
+            px_x, px_y = state.calibration.data_to_px(kt, ky)
+            pts_r = [[round(float(x), 1), round(float(y), 1)] for x, y in zip(px_x.tolist(), px_y.tolist())]
+            reconstructed.append(
+                {
+                    "label": get_arm_display_label(state, res.arm_id),
+                    "color": color_by_arm_id.get(res.arm_id, OVERLAY_PALETTE[idx % len(OVERLAY_PALETTE)]),
+                    "dash": dash_by_arm_id.get(res.arm_id, svg_dashes[idx % len(svg_dashes)]),
+                    "points": pts_r,
+                }
+            )
+
+    return {
+        "sig": f"qc_rev_{state_rev}_{w}x{h}_{len(digitized)}_{len(reconstructed)}",
+        "img_sig": f"qc_img_{state_rev}_{w}x{h}",
+        "img_uri": pil_to_png_data_uri(img_rgb),
+        "img_w": int(w),
+        "img_h": int(h),
+        "panel_box": panel_box,
+        "digitized": digitized,
+        "reconstructed": reconstructed,
+    }
+
+
+def _get_qc_viewer_component() -> Any:
+    """Register (once per active Streamlit runtime) an instant 100% client-side PNG+SVG zoom/pan QC viewer."""
+    global _QC_VIEWER_COMPONENT
+    import streamlit as st
+
+    mgr = st.components.v2.get_bidi_component_manager()
+    if _QC_VIEWER_COMPONENT is not None and mgr.get("kmdigitize_qc_viewer") is not None:
+        return _QC_VIEWER_COMPONENT
+
+    html_tpl = """
+    <div class="km-qc-wrap">
+      <div class="km-qc-bar">
+        <div class="km-qc-toggles">
+          <label class="km-qc-chk"><input type="checkbox" class="km-t-dig" checked /> Digitized curves</label>
+          <label class="km-qc-chk"><input type="checkbox" class="km-t-ipd" checked /> Reconstructed IPD</label>
+          <label class="km-qc-chk km-lbl-cens"><input type="checkbox" class="km-t-cens" checked /> Censoring marks (+)</label>
+          <label class="km-qc-chk"><input type="checkbox" class="km-t-box" checked /> Panel box</label>
+          <label class="km-qc-chk"><input type="checkbox" class="km-t-leg" checked /> Legend</label>
+        </div>
+        <div class="km-qc-zoom">
+          <button type="button" class="km-z-out" title="Zoom out">−</button>
+          <span class="km-z-pct">100%</span>
+          <button type="button" class="km-z-in" title="Zoom in">+</button>
+          <button type="button" class="km-z-rst" title="Reset zoom and pan">Reset</button>
+        </div>
+      </div>
+      <div class="km-qc-vp">
+        <div class="km-qc-stage">
+          <img class="km-qc-img" alt="KMDigitize QC Overlay" draggable="false" />
+          <svg class="km-qc-svg" preserveAspectRatio="none"></svg>
+        </div>
+        <div class="km-qc-legend"></div>
+      </div>
+    </div>
+    """
+    css_tpl = """
+    .km-qc-wrap {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      color: #1B263B;
+      width: 100%;
+    }
+    .km-qc-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px 14px;
+      padding: 6px 10px;
+      background: #F8FAFC;
+      border: 1px solid rgba(27, 38, 59, 0.14);
+      border-bottom: none;
+      border-radius: 7px 7px 0 0;
+      font-size: 13px;
+    }
+    .km-qc-toggles {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+    }
+    .km-qc-chk {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      user-select: none;
+      font-weight: 500;
+    }
+    .km-qc-chk input {
+      accent-color: #1D3557;
+      cursor: pointer;
+      width: 14px;
+      height: 14px;
+      margin: 0;
+    }
+    .km-qc-chk.is-disabled {
+      opacity: 0.45;
+      pointer-events: none;
+    }
+    .km-qc-zoom {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .km-qc-zoom button {
+      background: #FFFFFF;
+      border: 1px solid rgba(27, 38, 59, 0.22);
+      border-radius: 5px;
+      color: #1B263B;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 2px 8px;
+      cursor: pointer;
+      line-height: 1.35;
+    }
+    .km-qc-zoom button:hover {
+      background: #EDF2F7;
+    }
+    .km-z-pct {
+      min-width: 42px;
+      text-align: center;
+      font-size: 12px;
+      font-weight: 600;
+      color: #4A5568;
+    }
+    .km-qc-vp {
+      position: relative;
+      width: 100%;
+      overflow: hidden;
+      background: #FFFFFF;
+      border: 1px solid rgba(27, 38, 59, 0.14);
+      border-radius: 0 0 7px 7px;
+      line-height: 0;
+      user-select: none;
+      cursor: default;
+    }
+    .km-qc-vp.is-zoomed {
+      cursor: grab;
+    }
+    .km-qc-vp.is-dragging {
+      cursor: grabbing;
+    }
+    .km-qc-stage {
+      position: relative;
+      width: 100%;
+      transform-origin: 0 0;
+      will-change: transform;
+    }
+    .km-qc-img {
+      width: 100%;
+      height: auto;
+      display: block;
+      pointer-events: none;
+    }
+    .km-qc-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .km-qc-legend {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: rgba(255, 255, 255, 0.90);
+      border: 1px solid rgba(27, 38, 59, 0.18);
+      border-radius: 6px;
+      padding: 6px 9px;
+      font-size: 11.5px;
+      line-height: 1.4;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+      pointer-events: none;
+      max-width: 48%;
+    }
+    .km-leg-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .km-leg-swatch {
+      flex: 0 0 24px;
+      height: 10px;
+    }
+    """
+    js_tpl = """
+    export default function(component) {
+      const { data, parentElement } = component;
+      if (!data) return;
+
+      const vp = parentElement.querySelector('.km-qc-vp');
+      const stage = parentElement.querySelector('.km-qc-stage');
+      const img = parentElement.querySelector('.km-qc-img');
+      const svg = parentElement.querySelector('.km-qc-svg');
+      const leg = parentElement.querySelector('.km-qc-legend');
+      const tDig = parentElement.querySelector('.km-t-dig');
+      const tIpd = parentElement.querySelector('.km-t-ipd');
+      const tCens = parentElement.querySelector('.km-t-cens');
+      const lblCens = parentElement.querySelector('.km-lbl-cens');
+      const tBox = parentElement.querySelector('.km-t-box');
+      const tLeg = parentElement.querySelector('.km-t-leg');
+      const btnIn = parentElement.querySelector('.km-z-in');
+      const btnOut = parentElement.querySelector('.km-z-out');
+      const btnRst = parentElement.querySelector('.km-z-rst');
+      const zPct = parentElement.querySelector('.km-z-pct');
+      if (!vp || !stage || !img || !svg) return;
+
+      const SVG_NS = 'http://www.w3.org/2000/svg';
+      const mk = (tag, attrs) => {
+        const el = document.createElementNS(SVG_NS, tag);
+        for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+        return el;
+      };
+
+      const stepPointsStr = (pts) => {
+        if (!pts || pts.length < 2) return '';
+        const out = [];
+        for (let i = 0; i < pts.length; i++) {
+          if (i > 0) out.push(`${pts[i][0]},${pts[i - 1][1]}`);
+          out.push(`${pts[i][0]},${pts[i][1]}`);
+        }
+        return out.join(' ');
+      };
+
+      // Update PNG only when state revision changes
+      const imgW = Number(data.img_w) || 1;
+      const imgH = Number(data.img_h) || 1;
+      if (img.getAttribute('data-img-sig') !== data.img_sig) {
+        img.src = data.img_uri;
+        img.setAttribute('data-img-sig', data.img_sig || '');
+      }
+      svg.setAttribute('viewBox', `0 0 ${imgW} ${imgH}`);
+
+      // Rebuild lightweight SVG vector layers only when revision signature changes
+      let gBox = svg.querySelector('.km-layer-box');
+      let gDig = svg.querySelector('.km-layer-dig');
+      let gCens = svg.querySelector('.km-layer-cens');
+      let gIpd = svg.querySelector('.km-layer-ipd');
+
+      if (stage.getAttribute('data-sig') !== data.sig) {
+        while (svg.firstChild) svg.removeChild(svg.firstChild);
+        gBox = mk('g', { class: 'km-layer-box' });
+        gDig = mk('g', { class: 'km-layer-dig' });
+        gCens = mk('g', { class: 'km-layer-cens' });
+        gIpd = mk('g', { class: 'km-layer-ipd' });
+
+        if (data.panel_box) {
+          const b = data.panel_box;
+          gBox.appendChild(mk('rect', {
+            x: b.x1, y: b.y1,
+            width: Math.max(0, b.x2 - b.x1), height: Math.max(0, b.y2 - b.y1),
+            fill: 'none', stroke: '#00B4D8', 'stroke-width': 1.5,
+            'stroke-dasharray': '4,4', 'vector-effect': 'non-scaling-stroke',
+          }));
+        }
+
+        const cArm = Math.max(3.0, Math.min(imgW, imgH) / 145.0);
+        const digList = Array.isArray(data.digitized) ? data.digitized : [];
+        for (const arm of digList) {
+          const pStr = stepPointsStr(arm.points);
+          if (pStr) {
+            gDig.appendChild(mk('polyline', {
+              points: pStr, fill: 'none', stroke: arm.color,
+              'stroke-width': 2.8, 'stroke-opacity': 0.72,
+              'stroke-linejoin': 'miter', 'vector-effect': 'non-scaling-stroke',
+            }));
+          }
+          if (Array.isArray(arm.censor)) {
+            for (const pt of arm.censor) {
+              const cx = pt[0], cy = pt[1];
+              gCens.appendChild(mk('line', {
+                x1: cx - cArm, x2: cx + cArm, y1: cy, y2: cy,
+                stroke: arm.color, 'stroke-width': 1.35, 'vector-effect': 'non-scaling-stroke',
+              }));
+              gCens.appendChild(mk('line', {
+                x1: cx, x2: cx, y1: cy - cArm, y2: cy + cArm,
+                stroke: arm.color, 'stroke-width': 1.35, 'vector-effect': 'non-scaling-stroke',
+              }));
+            }
+          }
+        }
+
+        const recList = Array.isArray(data.reconstructed) ? data.reconstructed : [];
+        for (const rec of recList) {
+          const rStr = stepPointsStr(rec.points);
+          if (rStr) {
+            gIpd.appendChild(mk('polyline', {
+              points: rStr, fill: 'none', stroke: '#FFFFFF',
+              'stroke-width': 3.4, 'stroke-opacity': 0.62,
+              'vector-effect': 'non-scaling-stroke',
+            }));
+            gIpd.appendChild(mk('polyline', {
+              points: rStr, fill: 'none', stroke: rec.color,
+              'stroke-width': 1.9, 'stroke-dasharray': rec.dash || '7,4',
+              'vector-effect': 'non-scaling-stroke',
+            }));
+          }
+        }
+
+        svg.appendChild(gBox);
+        svg.appendChild(gDig);
+        svg.appendChild(gCens);
+        svg.appendChild(gIpd);
+        stage.setAttribute('data-sig', data.sig || '');
+      }
+
+      const buildLegend = () => {
+        if (!leg) return;
+        const showDig = tDig.checked;
+        const showIpd = tIpd.checked;
+        const showLeg = tLeg.checked;
+        const digList = showDig && Array.isArray(data.digitized) ? data.digitized : [];
+        const recList = showIpd && Array.isArray(data.reconstructed) ? data.reconstructed : [];
+        if (!showLeg || (digList.length === 0 && recList.length === 0)) {
+          leg.style.display = 'none';
+          return;
+        }
+        leg.style.display = '';
+        leg.innerHTML = '';
+        const addRow = (label, color, dash, opacity, sw) => {
+          const row = document.createElement('div');
+          row.className = 'km-leg-row';
+          const swSvg = mk('svg', { class: 'km-leg-swatch', viewBox: '0 0 24 10' });
+          if (dash) {
+            swSvg.appendChild(mk('line', { x1: 0, x2: 24, y1: 5, y2: 5, stroke: '#FFFFFF', 'stroke-width': 3.5 }));
+          }
+          const lAttrs = { x1: 0, x2: 24, y1: 5, y2: 5, stroke: color, 'stroke-width': sw, 'stroke-opacity': opacity };
+          if (dash) lAttrs['stroke-dasharray'] = dash;
+          swSvg.appendChild(mk('line', lAttrs));
+          const span = document.createElement('span');
+          span.textContent = label;
+          row.appendChild(swSvg);
+          row.appendChild(span);
+          leg.appendChild(row);
+        };
+        for (const a of digList) addRow(`Digitized: ${a.label}`, a.color, null, 0.78, 2.8);
+        for (const r of recList) addRow(`Reconstructed IPD: ${r.label}`, r.color, r.dash || '7,4', 1.0, 2.0);
+      };
+
+      const applyLayerVisibility = () => {
+        if (gDig) gDig.style.display = tDig.checked ? '' : 'none';
+        if (gIpd) gIpd.style.display = tIpd.checked ? '' : 'none';
+        if (gCens) gCens.style.display = (tDig.checked && tCens.checked) ? '' : 'none';
+        if (gBox) gBox.style.display = tBox.checked ? '' : 'none';
+        if (lblCens) lblCens.classList.toggle('is-disabled', !tDig.checked);
+        buildLegend();
+      };
+      applyLayerVisibility();
+
+      // Persist zoom/pan state across harmless Streamlit parent reruns via DOM properties on vp
+      if (typeof vp._kmScale !== 'number') {
+        vp._kmScale = 1.0;
+        vp._kmTx = 0.0;
+        vp._kmTy = 0.0;
+      }
+
+      const clampPan = () => {
+        const vw = vp.clientWidth || 1;
+        const vh = vp.clientHeight || 1;
+        const sw = vw * vp._kmScale;
+        const sh = vh * vp._kmScale;
+        if (vp._kmScale <= 1.001) {
+          vp._kmScale = 1.0;
+          vp._kmTx = 0.0;
+          vp._kmTy = 0.0;
+        } else {
+          vp._kmTx = Math.min(0, Math.max(vw - sw, vp._kmTx));
+          vp._kmTy = Math.min(0, Math.max(vh - sh, vp._kmTy));
+        }
+      };
+
+      const applyTransform = () => {
+        clampPan();
+        stage.style.transform = `translate(${vp._kmTx}px, ${vp._kmTy}px) scale(${vp._kmScale})`;
+        if (zPct) zPct.textContent = `${Math.round(vp._kmScale * 100)}%`;
+        vp.classList.toggle('is-zoomed', vp._kmScale > 1.001);
+      };
+      applyTransform();
+
+      const zoomAt = (factor, clientX, clientY) => {
+        const rect = vp.getBoundingClientRect();
+        const px = clientX - rect.left;
+        const py = clientY - rect.top;
+        const oldS = vp._kmScale;
+        const newS = Math.min(8.0, Math.max(1.0, oldS * factor));
+        if (Math.abs(newS - oldS) < 1e-4) return;
+        const ratio = newS / oldS;
+        vp._kmTx = px - ratio * (px - vp._kmTx);
+        vp._kmTy = py - ratio * (py - vp._kmTy);
+        vp._kmScale = newS;
+        applyTransform();
+      };
+
+      const onWheel = (e) => {
+        // When already at 100% and scrolling down, let the parent Streamlit page scroll naturally!
+        if (vp._kmScale <= 1.001 && e.deltaY > 0) return;
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.18 : 1.0 / 1.18;
+        zoomAt(factor, e.clientX, e.clientY);
+      };
+
+      let dragging = false;
+      let startX = 0, startY = 0, baseTx = 0, baseTy = 0;
+      const onDown = (e) => {
+        if (e.button !== 0 || vp._kmScale <= 1.001) return;
+        dragging = true;
+        startX = e.clientX;
+        startY = e.clientY;
+        baseTx = vp._kmTx;
+        baseTy = vp._kmTy;
+        vp.classList.add('is-dragging');
+      };
+      const onMove = (e) => {
+        if (!dragging) return;
+        vp._kmTx = baseTx + (e.clientX - startX);
+        vp._kmTy = baseTy + (e.clientY - startY);
+        applyTransform();
+      };
+      const onUp = () => {
+        if (!dragging) return;
+        dragging = false;
+        vp.classList.remove('is-dragging');
+      };
+      const onDblClick = () => {
+        vp._kmScale = 1.0;
+        vp._kmTx = 0.0;
+        vp._kmTy = 0.0;
+        applyTransform();
+      };
+      const onBtnIn = () => {
+        const r = vp.getBoundingClientRect();
+        zoomAt(1.35, r.left + r.width / 2, r.top + r.height / 2);
+      };
+      const onBtnOut = () => {
+        const r = vp.getBoundingClientRect();
+        zoomAt(1.0 / 1.35, r.left + r.width / 2, r.top + r.height / 2);
+      };
+
+      const toggles = [tDig, tIpd, tCens, tBox, tLeg];
+      toggles.forEach((el) => el && el.addEventListener('change', applyLayerVisibility));
+      vp.addEventListener('wheel', onWheel, { passive: false });
+      vp.addEventListener('mousedown', onDown);
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      vp.addEventListener('dblclick', onDblClick);
+      btnIn && btnIn.addEventListener('click', onBtnIn);
+      btnOut && btnOut.addEventListener('click', onBtnOut);
+      btnRst && btnRst.addEventListener('click', onDblClick);
+
+      return () => {
+        toggles.forEach((el) => el && el.removeEventListener('change', applyLayerVisibility));
+        vp.removeEventListener('wheel', onWheel);
+        vp.removeEventListener('mousedown', onDown);
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        vp.removeEventListener('dblclick', onDblClick);
+        btnIn && btnIn.removeEventListener('click', onBtnIn);
+        btnOut && btnOut.removeEventListener('click', onBtnOut);
+        btnRst && btnRst.removeEventListener('click', onDblClick);
+      };
+    }
+    """
+    _QC_VIEWER_COMPONENT = st.components.v2.component(
+        "kmdigitize_qc_viewer",
+        html=html_tpl,
+        css=css_tpl,
+        js=js_tpl,
+    )
+    return _QC_VIEWER_COMPONENT
+
+
 def _render_compact_summary_bar(state: DigitizationState, elapsed_s: float) -> str:
     """Build a crisp, compact HTML badge bar so run metadata fits cleanly on any screen without truncation."""
     cal = state.calibration
@@ -1227,6 +1760,8 @@ def run_streamlit_app() -> None:
             "km_cached_qc_rev",
             "km_cached_qc_img",
             "km_cached_qc_layers",
+            "km_cached_qc_payload_rev",
+            "km_cached_qc_payload",
             "km_cached_zip_rev",
             "km_cached_zip_bundle",
             "km_cached_seed_base_key",
@@ -1952,36 +2487,29 @@ def run_streamlit_app() -> None:
             for w in state.warnings:
                 st.warning(w)
 
-    # Always-visible zoomable & pannable closed-loop QC overlay with viewport-preserving layer toggles
+    # Always-visible instant client-side PNG + SVG zoomable QC overlay (<1 ms layer toggles, 60 fps pan/zoom!)
     cur_rev = int(st.session_state.get("km_state_rev", 0))
     @st.fragment
     def _qc_overlay_fragment() -> None:
-        tc1, tc2, tc3, tc4 = st.columns([1.4, 1.6, 1.4, 1.2])
-        show_dig = tc1.checkbox("Digitized curves", value=True, key="qc_layer_dig")
-        show_ipd = tc2.checkbox("Reconstructed IPD", value=True, key="qc_layer_ipd")
-        show_cens = tc3.checkbox("Censoring marks (+)", value=True, key="qc_layer_cens", disabled=not show_dig)
-        show_box = tc4.checkbox("Panel box", value=True, key="qc_layer_box")
+        if (
+            st.session_state.get("km_cached_qc_payload_rev") != cur_rev
+            or "km_cached_qc_payload" not in st.session_state
+        ):
+            st.session_state["km_cached_qc_payload"] = build_qc_viewer_payload(state, state_rev=cur_rev)
+            st.session_state["km_cached_qc_payload_rev"] = cur_rev
+        qc_payload = st.session_state["km_cached_qc_payload"]
 
         try:
-            qc_fig = build_qc_plotly_figure(
-                state,
-                show_digitized=bool(show_dig),
-                show_reconstructed=bool(show_ipd),
-                show_panel_box=bool(show_box),
-                show_censor_marks=bool(show_cens),
-                uirevision=f"qc_rev_{cur_rev}",
-            )
-            st.plotly_chart(
-                qc_fig,
-                use_container_width=True,
-                key="km_qc_plotly_chart",
-                config={
-                    "scrollZoom": True,
-                    "displayModeBar": True,
-                    "modeBarButtonsToRemove": ["zoom2d", "select2d", "lasso2d", "autoScale2d", "toImage"],
-                },
-            )
+            qc_comp = _get_qc_viewer_component()
+            qc_comp(data=qc_payload, key="km_instant_qc_viewer")
         except Exception:
+            # Graceful fallback for headless AppTest / non-v2 runtimes: cached crisp Matplotlib QC overlay
+            tc1, tc2, tc3, tc4 = st.columns([1.4, 1.6, 1.4, 1.2])
+            show_dig = tc1.checkbox("Digitized curves", value=True, key="qc_layer_dig")
+            show_ipd = tc2.checkbox("Reconstructed IPD", value=True, key="qc_layer_ipd")
+            show_cens = tc3.checkbox("Censoring marks (+)", value=True, key="qc_layer_cens", disabled=not show_dig)
+            show_box = tc4.checkbox("Panel box", value=True, key="qc_layer_box")
+
             cache_dict = st.session_state.setdefault("km_cached_qc_layers", {})
             if st.session_state.get("km_cached_qc_rev") != cur_rev:
                 cache_dict.clear()
@@ -1997,8 +2525,8 @@ def run_streamlit_app() -> None:
                 )
             st.image(cache_dict[layer_key], use_container_width=True)
         st.caption(
-            "**How to inspect this QC plot:** Drag to **pan**, scroll (or use **+ / −** top-right) to **zoom in**, and double-click to reset. "
-            "Every layer sits directly on top of the original figure at identical scale—toggle layers off above (or click legend items) while zoomed in to compare pixel-for-pixel."
+            "**How to inspect this QC plot:** Scroll up (or click **+ / −**) to **zoom**, drag to **pan**, and double-click (or **Reset**) to return to 100%. "
+            "Toggling **Digitized curves**, **Reconstructed IPD**, **Censoring marks (+)**, **Panel box**, or **Legend** runs instantaneously in your browser at exact pixel scale."
         )
 
     _qc_overlay_fragment()

@@ -1,206 +1,192 @@
 # KMDigitize
 
-Simulation of Kaplan-Meier survival plots for training an automated KM curve digitizer.
+**100% Offline Kaplan–Meier & Cumulative Incidence Curve Digitizer and Constrained Individual Patient Data (IPD) Reconstructor.**
 
 **Author:** Hugo Pedder, University of Bristol
 
----
+KMDigitize recovers step-function survival or cumulative incidence coordinates (`1 − S(t)`), censoring marks, axis calibration, and risk tables from published figures (PNG, JPG, TIFF, or multi-page PDFs) and reconstructs individual patient data (IPD) with closed-loop visual quality control.
 
-## 1. Background and objectives
-
-Published survival analyses almost always report a Kaplan-Meier (KM) plot, but rarely
-release the underlying individual patient data. Evidence synthesis and health technology
-assessment therefore depend on **digitizing** those plots — recovering approximate
-event/censoring times from the published image so that survival curves can be
-re-analysed, extrapolated, or pooled across studies. Current automated methods do exist (e.g. `SurgdigitizeR`), but they often fail unless
-the plot in question is an "ideal" KM plot. 
-
-We had aimed to develop a better tool for this, but the problem is challenging given the range 
-of plot formats and quality (resoultion, etc). Machine-learning approaches to this need a 
-large corpus of KM plot images paired with known ground-truth data. Such a corpus does not 
-exist, because for real published plots the ground truth is precisely what is unavailable.
-
-**This repository is the data-generation half of the project.** It mass-produces
-randomised, realistic-looking KM plots as JPEG images, each paired with the exact
-`(Time, Survival)` coordinates that produced it. The randomisation deliberately spans the
-stylistic variation seen in the published literature, so that a model trained on the
-output generalises to real figures.
-
-For now we are no longer working on developing the machine learning tool, but we hope this
-data generating project can help those who might currently be working on that.
-
-### Aspects of KM plots that need to be accounted for
-
-These are sources of nuisance variation that we try to capture in this simulation:
-
-- Pixelation
-- Irrelevant text on the plot
-  - may cover part of the curves
-  - may include a box surrounding it
-- Multiple KM curves (including more than 2)
-- Vertical lines at specific time points
-- Horizontal lines at specific survival percentages
-- Confidence intervals around the KM curves
-- Different line types
-- Extrapolation curves
-- Graph grid lines
-- Graph background colour
-
-### Features of plots that need to be extracted
-
-These are the quantities that any automated digitizer should recover:
-
-- KM steps
-- Censoring lines (may be above, below, or both)
-- Axes range
-- Numbers at risk
+> **Privacy & Offline Guarantee:** All neural inference (ONNX Runtime on CPU), OCR (RapidOCR), PDF scanning (PyMuPDF), and survival modelling run **strictly locally on your machine**. There are zero cloud API calls and telemetry is disabled (`gatherUsageStats = false`), making it suitable for confidential NICE / HTA / academic-in-confidence figures.
 
 ---
 
-## 2. Pipeline
+## Key Capabilities
 
-`SimulatePlot.R` is the entry point. Run this to run the simulation and generate
-the plots & IPD files. Each iteration of its loop runs:
+- **PDF KM Plot Scanner & Multi-Panel Splitter:** Automatically scans entire multi-page PDF dossiers (e.g. ~500-page NICE committee papers in ~25–30s on CPU), identifies potential KM plots with page numbers and captions, and splits multi-panel figures (A/B/C/D) into separate clickable thumbnails.
+- **Exact Vector PDF Fast-Path + Offline Raster ML Pipeline:** Uses exact vector stroke extraction on clean vector PDFs and automatically falls back to the offline Stage 1–4 ML pipeline on scanned PDFs, embedded bitmaps, or cropped regions.
+- **Interactive Closed-Loop Review App (`Streamlit`):**
+  - **Instant Client-Side Zoomable QC Viewer:** Scroll to zoom, drag to pan, and toggle *Digitized curves*, *Reconstructed IPD*, *Censoring marks (+)*, *Panel box*, and *Legend* on/off instantaneously in the browser at exact 1:1 pixel scale.
+  - **Fix / Add Curves:** Fix drifted chunks, crossings, or clipped tails **in place** (preserving labels & risk-table rows) via multi-pin Viterbi snapping or instant monotonic segment patching, with 1-click **Undo**.
+  - **Visual Axis Calibration Check & Editor:** Pan/zoom over detected X/Y tick pixels and fix or add ticks in < 1s.
+  - **Censoring-Aware Constrained IPD Reconstruction:** Uses censoring positions and risk-table counts to reconstruct IPD (never fabricates `N = 100` when risk counts are absent), with live **Reference Arm** switching for Cox HRs & log-rank tests, custom **Landmark times**, optional **Guyot (2012)** side-by-side comparison, and optional **PAVA admissible ensemble uncertainty**.
+  - **Complete Offline Exports:** Download `curves.csv`, `ipd.csv`, `summary_arms.csv`, `summary.json`, and `qc_overlay.png` individually or as a single `.zip`.
 
-```
-SimulatePlot.R  (driver; loops nsims times)
-  │
-  ├── source("SimulateKMdat.R")  ──► This simulates the patient data
-  │        Randomises: number of arms, arm sizes, allocation ratio,
-  │        survival distribution, censoring, study-duration cutoff.
-  |        Can edit parameters within this script.
-  │
-  ├── source("PlotKM.R")         ──► Generates KM plot
-  │        Randomises: plot engine, theme, palette, line types, risk table,
-  │        confidence intervals, median lines, axis labels, legend
-  │
-  ├── write csvdat/testN.csv     ──► Writes the true IPD to file (Time, Survival)
-  │
-  └── ggsave() + magick          ──► Saves plot to file
-           Randomises: figure width/height, aspect ratio, DPI,
-           JPEG quality, small rotation; then resizes to 800x800
+---
+
+## Model Weights Setup (Required Once)
+
+Trained ONNX weights are excluded from Git history (`.gitignore`) due to their size (~295 MiB total). Before launching the app or CLI, place these two files inside the `weights/` directory at the repository root:
+
+```text
+weights/
+├── stage1_layout.onnx   # ~99 MiB  (YOLOv8m layout & tick-spine detector)
+└── stage3_curves.onnx   # ~196 MiB (ConvNeXt-FPN curve & censoring extractor)
 ```
 
-The `(csvdat/testN.csv, plots/testN.jpg)` pair is the training example: the image is the
-input, the CSV is the target.
+*(Ask the repository maintainer for the `weights/` archive if you received this repository via Git.)*
 
 ---
 
-## 3. File structure
+## Quick Start for Colleagues
 
-| Path | Purpose |
-|---|---|
-| `SimulatePlot.R` | **Entry point.** Loads packages, sources `KMFunctions.R`, then loops `nsims` times: generates data, builds the plot, writes the ground-truth CSV, and renders the JPEG with randomised size, DPI, quality and rotation. |
-| `SimulateKMdat.R` | **Data generation.** Draws number of arms, arm sizes, allocation ratios, censoring scheme and study-duration cutoff; simulates survival times; fits `survfit()`; reshapes the fit into `km_data` (Time, Survival, censoring counts, CIs, Treatment). |
-| `PlotKM.R` | **Plot construction.** Two engines — `survminer::ggsurvplot` (default) or raw `ggplot2` — with randomised styling. Produces the ggplot object `g`. |
-| `KMFunctions.R` | **Helper functions** (see below). |
-| `csvdat/` | Ground-truth output: `testN.csv`, two columns `Time`, `Survival`. |
-| `plots/` | Image output: `testN.jpg`, 800x800. |
-| `KMDigitize.Rproj` | RStudio project file. |
-| `.Rproj.user/`, `.Rhistory` | RStudio session state (not part of the pipeline). |
+### Option 1: Docker (Recommended — Zero Python Setup)
 
-### Functions in `KMFunctions.R`
+Requires [Docker Desktop](https://www.docker.com/products/docker-desktop/) (Windows / macOS) or Docker Engine (Linux). No Python, Conda, or PyTorch installation is needed on your machine.
 
-| Function | Purpose |
-|---|---|
-| `pick_surv(n, maxtime, pick)` | Draws `n` survival times from distribution `pick`. See the table below. |
-| `simulate_survival_time(cum_hazard, time_grid)` | Inverse-transform sampling of a single survival time from a cumulative hazard evaluated on a grid. Used by the spline branch of `pick_surv`. |
-| `generate_random_theme()` | Returns a random ggplot2 theme — either a fully randomised `theme()` (fonts, backgrounds, border, tick length, text sizes and angles, legend position, margins) or one of the six built-in themes. |
-| `generate_random_words(n, length)` | Generates `n` random alphanumeric/symbol strings of the given length, used for plot titles, axis labels and treatment names. |
+1. Clone or unzip the repository and copy `stage1_layout.onnx` and `stage3_curves.onnx` into `weights/`.
+2. Launch the app from the repository root:
 
-### Survival distributions (`pick`)
-
-| `pick` | Distribution |
-|---|---|
-| 1 | Exponential |
-| 2 | Weibull |
-| 3 | Log-normal |
-| 4 | Logistic (absolute value) |
-| 5 | Gompertz |
-| 6 | Gamma |
-| 7 | Generalised gamma |
-| 8 | M-spline (sampled via an I-spline cumulative hazard) |
-| 9 | Piecewise exponential |
-
-`SimulateKMdat.R` samples `pick` from `1:9`
-
----
-
-## 4. Running the simulation
-
-Set the working directory to the project root (or open `KMDigitize.Rproj`) and run:
-
-```r
-source("SimulatePlot.R")
+```bash
+docker compose up --build
 ```
 
-Adjust `nsims` at the top of `SimulatePlot.R` to control how many plots are produced.
-`csvdat/` and `plots/` are created automatically if absent. **Existing `testN.csv` and
-`testN.jpg` files are overwritten**, so archive previous runs before re-running.
+3. Open your browser to **`http://127.0.0.1:8501`**.
+4. Press `Ctrl+C` (or run `docker compose down`) when finished.
 
-### Required packages
+#### Using plain `docker build` / `docker run` (without Compose)
 
-`extraDistr`, `survival`, `tidyverse`, `stringi`, `flexsurv`, `magick`, `survminer`,
-`RColorBrewer`, plus `splines2` and `randomcoloR` (called via `::`).
-
-```r
-install.packages(c("extraDistr","survival","tidyverse","stringi","flexsurv",
-                   "magick","survminer","RColorBrewer","splines2","randomcoloR"))
+```bash
+docker build -t kmdigitize:latest .
+docker run --rm -p 127.0.0.1:8501:8501 -v "$(pwd)/weights:/app/weights:ro" kmdigitize:latest
 ```
 
-`magick` requires a working ImageMagick installation.
+*(On Windows PowerShell, use `${PWD}/weights:/app/weights:ro`.)*
 
-### Reproducibility
+#### Sharing a self-contained offline Docker image (for air-gapped machines)
 
-There is a commented-out `set.seed()` at the top of `SimulateKMdat.R`. Note that it sits
-*inside* the loop, so uncommenting it would make every simulation identical. To make a
-whole run reproducible, call `set.seed()` once before `source("SimulatePlot.R")` instead.
+```bash
+# On the build machine:
+docker build -t kmdigitize:latest .
+docker save -o kmdigitize_docker.tar kmdigitize:latest
 
----
-
-## 5. Control flags
-
-Two flags at the top of `PlotKM.R` govern how much variation is generated:
-
-| Flag | Default | Effect |
-|---|---|---|
-| `use.ggplot2` | `0` | `0` uses `survminer::ggsurvplot`; `1` uses the hand-built `ggplot2` branch. The commented line above it restores random selection between the two. |
-| `plain.ggsurvplot` | `FALSE` | When `TRUE`, the randomised ggsurvplot options are overridden with plain defaults: no p-value, no risk table, no confidence intervals, no median line, grey palette. Set to `FALSE` to generate the full range of randomised styles. |
-
-Flip `plain.ggsurvplot` to `TRUE` for simplified plots to ensure code is working.
+# On a colleague's machine (copy kmdigitize_docker.tar + weights/ folder):
+docker load -i kmdigitize_docker.tar
+docker run --rm -p 127.0.0.1:8501:8501 -v "${PWD}/weights:/app/weights:ro" kmdigitize:latest
+```
 
 ---
 
-## 6. What gets randomised
+### Option 2: Local Python / Conda Environment
 
-**Data** (`SimulateKMdat.R`)
+Requires **Python 3.10–3.13** (no GPU or PyTorch required for inference).
 
-- Number of arms (the `probs` vector supports 1–8)
-- Arm 1 size: `round(rbeta(1, 3, 10) * 500)`
-- Allocation ratio for further arms: scaled `rbeta(1, 5, 1)` in [0.25, 1]
-- Censoring rate
-- Whether all arms share one survival distribution (30%) or draw independently (70%)
-- Study-duration cutoff at `rbeta(1, 3, 2)` of the maximum observed time
-- Random treatment-arm labels
+```bash
+# 1. Create and activate an isolated environment (example with venv)
+python -m venv .venv
 
-**Plot** (`PlotKM.R`)
+# Windows PowerShell:
+.venv\Scripts\Activate.ps1
+# macOS / Linux:
+# source .venv/bin/activate
 
-- Theme (random `theme()` or a built-in), grid lines on/off
-- Colour palette
-- Censoring ticks on/off, shape, size
-- Risk table on/off and style
-- Confidence intervals on/off, ribbon vs step, alpha
-- Median survival lines (none / h / v / hv), extended or truncated
-- p-value display and position
-- Line widths, line types (shared or per-arm)
-- Axis labels, title, legend label (random strings or blank)
-- Survival axis on a 0–1 or 0–100 scale; y-axis minimum
+# 2. Install KMDigitize with the offline CPU app dependencies
+pip install --upgrade pip
+pip install -e ".[app]"
 
-**Image** (`SimulatePlot.R`)
+# 3. Ensure weights/stage1_layout.onnx and weights/stage3_curves.onnx are in place, then launch:
+streamlit run app.py
+```
 
-- Width 4–10 inches, aspect ratio `exp(N(0, 0.1))`
-- Resolution: truncated normal, mean 500 DPI, bounded [72, 800]
-- JPEG quality: truncated normal, mean 90, bounded [60, 100]
-- Rotation applied 40% of the time: truncated normal, mean 0°, bounded [-5°, 5°]
-- Final resize to 800x800
+The app opens automatically at **`http://127.0.0.1:8501`**.
 
+> **Note for developers:** If you modify backend Python modules (such as `kmdigitize/pipeline.py` or `kmdigitize/ml/...`), stop Streamlit (`Ctrl+C`) and re-run `streamlit run app.py` so Python reloads the updated modules cleanly.
+
+---
+
+## Using the Interactive App
+
+1. **Load a figure or PDF** in the left sidebar (`PNG`, `JPG`, `TIFF`, or multi-page `PDF`).
+   - For multi-page PDFs, click **`Scan PDF for KM Plots`** at the top of the viewer to locate all potential KM plots across the document (with page numbers and thumbnails) and click any card to jump directly to its magnified crop.
+   - For multi-panel images (e.g. 2-panel or 3-panel composites), click **`Auto-Detect / Split Panels`** or click-and-drag a crop rectangle directly over a single panel.
+2. Click **`Digitize Figure`** (~12–25s on CPU; < 2s on uncropped vector PDFs).
+3. **Inspect the Zoomable QC Plot** at the top:
+   - Scroll up (or click `+` / `−`) to zoom in, drag to pan, double-click or click `Reset` to return to 100%.
+   - Toggle **Digitized curves**, **Reconstructed IPD**, **Censoring marks (+)**, **Panel box**, and **Legend** instantaneously in the browser to verify exact alignment against the raw plot.
+4. **Refine if needed** (every edit recomputes IPD in < 1s without re-running Stage 1 or OCR):
+   - **`Arms & Labels`:** Confirm arm labels, drop spurious traces, adjust risk-table row pairings, or enter starting `N` if no risk table was printed.
+   - **`Risk Table & Mode`:** Edit any OCR risk-table cells, switch Survival `S(t)` vs. Cumulative Incidence `1 − S(t)`, or adjust start time `t₀`.
+   - **`Axis Calibration`:** Pan/zoom over orange X-ticks and green Y-ticks to check or edit tick values/pixel coordinates.
+   - **`Fix / Add Curves`:** Select an arm to fix in place (or `+ Add New Curve`), click 1+ numbered guide pins directly on the true curve, then run **`Snap / Re-trace Curve through Pins`** or instant **`Patch Segment Directly (<0.1s)`** (with 1-click **Undo**).
+5. **Review & Download (`Results & Export`):**
+   - Specify custom **Landmark times** (e.g. `12, 24, 36`) right above *Direct Digitized Curve Summaries*.
+   - Switch the **Reference Arm** dropdown to update Cox HRs, 95% CIs, and log-rank tests live.
+   - Optionally toggle **Compare side-by-side with Guyot (2012)** or **Run PAVA admissible ensemble uncertainty**.
+   - Download the full `.zip` bundle or individual CSV/PNG/JSON outputs.
+
+---
+
+## Command-Line Batch Usage
+
+For headless / automated batch runs on a single image, PDF page, or folder of figures:
+
+```bash
+# Digitize a single figure
+kmdigitize-run path/to/km_figure.png --out-dir outputs/my_trial
+
+# Digitize page 50 (0-indexed: 49) of a PDF with Guyot comparison and PAVA ensemble uncertainty
+kmdigitize-run path/to/dossier.pdf --page 49 --compare-guyot --ensemble --out-dir outputs/page50
+
+# Batch-digitize an entire folder of images
+kmdigitize-run path/to/figures_folder/ --out-dir outputs/batch_run
+```
+
+Run `kmdigitize-run --help` for all CLI flags.
+
+---
+
+## Running the Test Suite
+
+Install dev dependencies (`pip install -e ".[app,dev]"`) and run:
+
+```bash
+pytest -q
+```
+
+---
+
+## Pipeline Architecture & Repository Layout
+
+```text
+KMDigitize/
+├── app.py                              # Top-level Streamlit entrypoint (`streamlit run app.py`)
+├── Dockerfile                          # Reproducible 100% offline CPU container
+├── docker-compose.yml                  # Localhost-bound colleague deployment
+├── pyproject.toml                      # Package dependencies & CLI scripts
+├── .streamlit/config.toml              # Telemetry disabled, localhost binding
+├── weights/                            # Local ONNX models (stage1_layout.onnx, stage3_curves.onnx)
+├── kmdigitize/
+│   ├── app.py                          # Interactive Streamlit review UI + client-side SVG components
+│   ├── cli.py                          # `kmdigitize-run` batch CLI
+│   ├── pipeline.py                     # End-to-end Stage 1–4 orchestration & incremental edit recompute
+│   ├── pdf_scanner.py                  # Offline 2-stage PDF KM scanner & multi-panel splitter
+│   ├── schema.py                       # Unified sample & layout schemas
+│   ├── vector_pdf/                     # Exact PyMuPDF vector KM extractor & PMC miner
+│   ├── ml/
+│   │   ├── onnx_runners.py             # Offline CPU ONNX Runtime wrappers (Stage 1 + Stage 3)
+│   │   ├── stage1_layout/              # YOLOv8m layout & deskew
+│   │   ├── stage2_ocr/                 # Spine refiner, RapidOCR, monotonic RANSAC calibration, risk table
+│   │   ├── stage3_curves/              # Dual-mode ConvNeXt-FPN curve & censoring extractor
+│   │   └── decoding/step_decoder.py    # Pin-constrained Viterbi monotonic step decoder & segment patcher
+│   ├── reconstruction/
+│   │   ├── constrained_ipd.py          # Censoring-aware constrained IPD solver & PAVA ensemble
+│   │   ├── guyot.py                    # Classic Guyot (2012) IPD implementation
+│   │   └── stats.py                    # Medians, Greenwood CIs, RMST, landmarks, Cox PH, log-rank
+│   └── data_gen/                       # Python & R synthetic KM training data generators
+├── tests/                              # Unit, reconstruction, vector PDF, scanner, and Streamlit AppTest suite
+└── SimulatePlot.R / PlotKM.R / ...     # Original R (`survminer`/`ggplot2`) synthetic KM plot simulator
+```
+
+### Synthetic Data Generation (Training / Research)
+
+- **Python generator (`kmdigitize-gen`):** Vectorized multi-style synthetic KM/cumulative incidence dataset generator under `kmdigitize/data_gen/py_generator/`.
+- **Original R simulator (`SimulatePlot.R`, `SimulateKMdat.R`, `PlotKM.R`, `KMFunctions.R`):** Generates randomised `survminer`/`ggplot2` survival figures paired with ground-truth `(Time, Survival)` CSVs (`source("SimulatePlot.R")`).

@@ -1,0 +1,17 @@
+services:
+  kmdigitize:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: kmdigitize:latest
+    container_name: kmdigitize-app
+    # Strictly localhost-only so confidential HTA / NICE figures never leave your machine
+    ports:
+      - "127.0.0.1:8501:8501"
+    volumes:
+      # Place stage1_layout.onnx and stage3_curves.onnx inside ./weights before starting
+      - ./weights:/app/weights:ro
+    environment:
+      - MPLCONFIGDIR=/tmp/mpl_kmdig
+      - STREAMLIT_BROWSER_GATHER_USAGE_STATS=false
+    restart: unless-stopped

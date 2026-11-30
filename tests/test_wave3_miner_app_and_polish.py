@@ -764,7 +764,7 @@ def test_zoomable_qc_plotly_and_results_tab_landmarks_guyot_pava() -> None:
     """Verify pan-first zoomable Plotly QC figure and moved Landmarks / Guyot / PAVA controls in Results & Export."""
     from streamlit.testing.v1 import AppTest
 
-    from kmdigitize.app import build_qc_plotly_figure
+    from kmdigitize.app import build_qc_plotly_figure, build_qc_viewer_payload
 
     img = Image.new("RGB", (260, 180), (255, 255, 255))
     calib = AxisCalibration(
@@ -791,7 +791,17 @@ def test_zoomable_qc_plotly_and_results_tab_landmarks_guyot_pava() -> None:
     pipe = KMDigitizePipeline()
     pipe.recompute_from_edits(state, risk_table=rt)
 
-    # 1. Zoomable, pan-first Plotly QC figure preserves uirevision and supports toggling layers cleanly
+    # 1. Instant client-side PNG+SVG QC viewer payload (compact PNG + vector polylines + dash styles)
+    payload = build_qc_viewer_payload(state, state_rev=3)
+    assert payload["img_uri"].startswith("data:image/png;base64,")
+    assert payload["img_w"] == 260 and payload["img_h"] == 180
+    assert len(payload["digitized"]) == 2
+    assert payload["digitized"][0]["label"] == "Drug A"
+    assert len(payload["digitized"][0]["points"]) == 3
+    assert len(payload["reconstructed"]) == 2
+    assert payload["reconstructed"][0]["dash"] != payload["reconstructed"][1]["dash"]
+
+    # Also verify fallback Plotly QC helper preserves uirevision and supports toggling layers cleanly
     fig_all = build_qc_plotly_figure(state, show_digitized=True, show_reconstructed=True, uirevision="rev_1")
     assert fig_all.layout.dragmode == "pan"
     assert fig_all.layout.uirevision == "rev_1"
