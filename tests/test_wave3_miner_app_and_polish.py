@@ -758,3 +758,79 @@ def test_fix_curves_pin_viterbi_segment_patch_and_apptest_undo() -> None:
     reverted_state = at.session_state["km_state"]
     assert reverted_state.extracted_arms[0].steps_px == arm0_orig_steps
     assert len(at.session_state["km_curve_undo_stack"]) == 0
+
+
+def test_zoomable_qc_plotly_and_results_tab_landmarks_guyot_pava() -> None:
+    """Verify pan-first zoomable Plotly QC figure and moved Landmarks / Guyot / PAVA controls in Results & Export."""
+    from streamlit.testing.v1 import AppTest
+
+    from kmdigitize.app import build_qc_plotly_figure
+
+    img = Image.new("RGB", (260, 180), (255, 255, 255))
+    calib = AxisCalibration(
+        x_slope=0.15, x_intercept=-3.0, y_slope=-0.01, y_intercept=1.2,
+        x_residual_px=0.1, y_residual_px=0.1, y_scale="proportion", x_inliers=2, y_inliers=2,
+    )
+    arm0 = ExtractedArm(
+        arm_id=0, label="Drug A", steps_px=[(20.0, 20.0), (100.0, 35.0), (180.0, 50.0)],
+        times=np.array([0.0, 12.0, 24.0]), values=np.array([1.0, 0.85, 0.70]),
+    )
+    arm1 = ExtractedArm(
+        arm_id=1, label="Control", steps_px=[(20.0, 20.0), (100.0, 50.0), (180.0, 80.0)],
+        times=np.array([0.0, 12.0, 24.0]), values=np.array([1.0, 0.70, 0.40]),
+    )
+    rt = ParsedRiskTable([0.0, 12.0, 24.0], ["Drug A", "Control"], [[100, 80, 50], [100, 65, 30]])
+    state = DigitizationState(
+        source_path=Path("qc_zoom.png"),
+        source_kind="raster_ml",
+        image=img,
+        calibration=calib,
+        risk_table=rt,
+        extracted_arms=[arm0, arm1],
+    )
+    pipe = KMDigitizePipeline()
+    pipe.recompute_from_edits(state, risk_table=rt)
+
+    # 1. Zoomable, pan-first Plotly QC figure preserves uirevision and supports toggling layers cleanly
+    fig_all = build_qc_plotly_figure(state, show_digitized=True, show_reconstructed=True, uirevision="rev_1")
+    assert fig_all.layout.dragmode == "pan"
+    assert fig_all.layout.uirevision == "rev_1"
+    assert len(fig_all.data) >= 5  # Image + 2 digitized + 2 reconstructed (plus halos)
+    fig_raw = build_qc_plotly_figure(state, show_digitized=False, show_reconstructed=False, show_panel_box=False, uirevision="rev_1")
+    assert len(fig_raw.data) == 1  # Underlying original figure image only, same layout & scale!
+    assert list(fig_raw.layout.xaxis.range) == list(fig_all.layout.xaxis.range)
+    assert list(fig_raw.layout.yaxis.range) == list(fig_all.layout.yaxis.range)
+
+    # 2. AppTest: sidebar no longer has Landmarks / Guyot / PAVA; Results & Export controls compute all 3 live!
+    at = AppTest.from_file("app.py", default_timeout=25)
+    at.session_state["km_state"] = state
+    at.session_state["km_elapsed"] = 4.0
+    at.session_state["km_opts"] = {"compare_guyot": False, "run_ensemble": False, "ensemble_samples": 10, "weights_dir": "weights"}
+    at.run()
+    assert not at.exception, f"Startup exception: {at.exception}"
+
+    # Verify removed from left sidebar
+    assert not any("Landmark" in ti.label for ti in at.sidebar.text_input)
+    assert not any("Guyot" in cb.label or "PAVA" in cb.label for cb in at.sidebar.checkbox)
+
+    # Specify custom landmarks in Results & Export tab
+    lm_inputs = [ti for ti in at.text_input if "Landmark times" in ti.label]
+    assert lm_inputs, "Expected Landmark times input inside Results & Export tab"
+    lm_inputs[0].set_value("6, 18").run()
+    assert not at.exception, f"Landmark update exception: {at.exception}"
+    updated_st = at.session_state["km_state"]
+    assert list(updated_st.direct_curve_summaries[0].landmarks.keys()) == [6.0, 18.0]
+
+    # Toggle Guyot (2012) comparison ON inside Results & Export tab
+    guyot_cbs = [cb for cb in at.checkbox if "Guyot (2012)" in cb.label]
+    assert guyot_cbs, "Expected Guyot (2012) checkbox inside Results & Export tab"
+    guyot_cbs[0].set_value(True).run()
+    assert not at.exception, f"Guyot toggle exception: {at.exception}"
+    assert len(at.session_state["km_state"].arm_results_guyot) == 2
+
+    # Toggle PAVA admissible ensemble uncertainty ON inside Results & Export tab
+    pava_cbs = [cb for cb in at.checkbox if "PAVA admissible ensemble" in cb.label]
+    assert pava_cbs, "Expected PAVA ensemble checkbox inside Results & Export tab"
+    pava_cbs[0].set_value(True).run()
+    assert not at.exception, f"PAVA toggle exception: {at.exception}"
+    assert len(at.session_state["km_state"].ensemble_results) == 2

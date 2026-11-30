@@ -385,6 +385,169 @@ def build_calibration_plotly_figure(state: DigitizationState) -> Any:
     return fig
 
 
+def build_qc_plotly_figure(
+    state: DigitizationState,
+    show_digitized: bool = True,
+    show_reconstructed: bool = True,
+    show_panel_box: bool = True,
+    show_censor_marks: bool = True,
+    uirevision: str = "qc",
+) -> Any:
+    """Build a pan-first, scroll-zoomable Plotly closed-loop QC overlay over the exact original figure.
+
+    Preserves zoom/pan viewport via ``uirevision`` when toggling layers on/off so users can zoom
+    into crossings or tails and compare digitized / reconstructed curves pixel-for-pixel against
+    the raw underlying plot without any jump or resize.
+    """
+    import plotly.graph_objects as go
+    from kmdigitize.data_gen.py_generator.simulate_survival import fit_kaplan_meier
+
+    img_arr = np.asarray(state.image.convert("RGB"))
+    h, w = img_arr.shape[:2]
+
+    fig = go.Figure()
+    fig.add_trace(go.Image(z=img_arr, hoverinfo="skip"))
+
+    shapes: list[dict[str, Any]] = []
+    if show_panel_box and state.layout is not None:
+        p = state.layout.plot_panel
+        shapes.append(
+            {
+                "type": "rect",
+                "x0": float(p.x1),
+                "y0": float(p.y1),
+                "x1": float(p.x2),
+                "y1": float(p.y2),
+                "line": {"color": "#00B4D8", "width": 1.6, "dash": "dot"},
+                "fillcolor": "rgba(0,0,0,0)",
+            }
+        )
+
+    dash_styles = ["dash", "dashdot", "dot", "longdash", "longdashdot", "dash"]
+    color_by_arm_id: dict[int, str] = {}
+    dash_by_arm_id: dict[int, str] = {}
+    y_scale_lbl = (
+        "%"
+        if (state.source_kind != "vector_pdf" and state.calibration is not None and state.calibration.y_scale == "percent")
+        else ""
+    )
+
+    for idx, arm in enumerate(state.extracted_arms):
+        col = OVERLAY_PALETTE[idx % len(OVERLAY_PALETTE)]
+        dash = dash_styles[idx % len(dash_styles)]
+        color_by_arm_id[arm.arm_id] = col
+        dash_by_arm_id[arm.arm_id] = dash
+        disp_lbl = get_arm_display_label(state, arm.arm_id)
+
+        if show_digitized and arm.steps_px:
+            xs = [float(pt[0]) for pt in arm.steps_px]
+            ys = [float(pt[1]) for pt in arm.steps_px]
+            t_arr = arm.times if len(arm.times) == len(xs) else np.zeros(len(xs))
+            v_arr = arm.values if len(arm.values) == len(xs) else np.zeros(len(xs))
+            custom = np.column_stack([t_arr, v_arr])
+            fig.add_trace(
+                go.Scatter(
+                    x=xs,
+                    y=ys,
+                    mode="lines",
+                    name=f"Digitized: {disp_lbl}",
+                    line={"shape": "hv", "color": col, "width": 2.8},
+                    opacity=0.72,
+                    customdata=custom,
+                    hovertemplate=(
+                        f"<b>Digitized: {disp_lbl}</b><br>"
+                        f"t = %{{customdata[0]:.2f}}, y = %{{customdata[1]:.2f}}{y_scale_lbl}<extra></extra>"
+                    ),
+                )
+            )
+        if show_digitized and show_censor_marks and arm.censor_px:
+            cxs = [float(pt[0]) for pt in arm.censor_px]
+            cys = [float(pt[1]) for pt in arm.censor_px]
+            fig.add_trace(
+                go.Scatter(
+                    x=cxs,
+                    y=cys,
+                    mode="markers",
+                    name=f"Censored: {disp_lbl}",
+                    marker={"symbol": "cross-thin-open", "size": 7, "color": col, "line": {"width": 1.4, "color": col}},
+                    showlegend=False,
+                    hoverinfo="skip",
+                )
+            )
+
+    if show_reconstructed and state.calibration is not None and state.arm_results_constrained:
+        y_scale = "proportion" if state.source_kind == "vector_pdf" else state.calibration.y_scale
+        for idx, res in enumerate(state.arm_results_constrained):
+            km = fit_kaplan_meier(res.ipd["time"].to_numpy(), res.ipd["status"].to_numpy(), start_time=state.start_time)
+            kt = km["times"]
+            ks = km["survival"]
+            ky = (1.0 - ks) if state.curve_type == "cuminc" else ks
+            if y_scale == "percent":
+                ky = ky * 100.0
+            px_x, px_y = state.calibration.data_to_px(kt, ky)
+            arm_col = color_by_arm_id.get(res.arm_id, OVERLAY_PALETTE[idx % len(OVERLAY_PALETTE)])
+            arm_dash = dash_by_arm_id.get(res.arm_id, dash_styles[idx % len(dash_styles)])
+            disp_lbl = get_arm_display_label(state, res.arm_id)
+            custom_r = np.column_stack([kt, ky])
+            # Subtle white halo so dashed IPD refit stays crisp over dense lines
+            fig.add_trace(
+                go.Scatter(
+                    x=px_x,
+                    y=px_y,
+                    mode="lines",
+                    line={"shape": "hv", "color": "rgba(255,255,255,0.65)", "width": 3.0},
+                    showlegend=False,
+                    hoverinfo="skip",
+                )
+            )
+            fig.add_trace(
+                go.Scatter(
+                    x=px_x,
+                    y=px_y,
+                    mode="lines",
+                    name=f"Reconstructed IPD: {disp_lbl}",
+                    line={"shape": "hv", "color": arm_col, "width": 2.0, "dash": arm_dash},
+                    customdata=custom_r,
+                    hovertemplate=(
+                        f"<b>Reconstructed IPD: {disp_lbl}</b><br>"
+                        f"t = %{{customdata[0]:.2f}}, y = %{{customdata[1]:.2f}}{y_scale_lbl}<extra></extra>"
+                    ),
+                )
+            )
+
+    disp_h = int(np.clip(round(h * (820.0 / max(w, 1))) + 48, 400, 660))
+    fig.update_layout(
+        shapes=shapes,
+        margin={"l": 6, "r": 6, "t": 40, "b": 6},
+        height=disp_h,
+        xaxis={
+            "range": [0, w],
+            "visible": False,
+            "showgrid": False,
+            "constrain": "domain",
+        },
+        yaxis={
+            "range": [h, 0],
+            "visible": False,
+            "showgrid": False,
+            "scaleanchor": "x",
+            "scaleratio": 1,
+        },
+        dragmode="pan",
+        hovermode="closest",
+        uirevision=uirevision,
+        legend={
+            "orientation": "h",
+            "yanchor": "bottom",
+            "y": 1.01,
+            "xanchor": "left",
+            "x": 0,
+            "font": {"size": 11},
+        },
+    )
+    return fig
+
+
 def update_pairwise_reference_arm(
     state: DigitizationState,
     ref_arm_id: int,
@@ -1196,49 +1359,17 @@ def run_streamlit_app() -> None:
             )
 
         st.divider()
-        st.header("2. Statistical Options")
+        st.header("2. Digitization Options")
         ct_choice = st.selectbox(
             "Curve Type",
             ["Auto-detect", "Survival S(t)", "Cumulative Incidence 1-S(t)"],
             disabled=is_busy,
-            help="Leave on Auto-detect unless an unusual curve starts near the middle of the y-axis.",
+            help="Leave on Auto-detect unless an unusual curve starts near the middle of the y-axis. Landmark times, Guyot comparison, and PAVA uncertainty are available in the Results & Export tab.",
         )
         ct_override = (
             "survival"
             if ct_choice == "Survival S(t)"
             else ("cuminc" if ct_choice == "Cumulative Incidence 1-S(t)" else None)
-        )
-        landmark_str = st.text_input(
-            "Landmark times (optional, e.g. 12, 24)",
-            value="",
-            disabled=is_busy,
-            help=(
-                "Specific timepoints (in x-axis units, e.g. '12, 24' for 12- and 24-month survival) where you want "
-                "exact survival probabilities S(t) reported side-by-side across every arm so you can verify against "
-                "published landmark numbers. Leave blank to auto-pick 3 shared clean timepoints."
-            ),
-        )
-        compare_guyot = st.checkbox(
-            "Compare side-by-side with Guyot (2012)",
-            value=False,
-            disabled=is_busy,
-            help="Also run classic Guyot (2012) IPD reconstruction alongside KMDigitize's censoring-aware constrained solver for methodological comparison.",
-        )
-        run_ensemble = st.checkbox(
-            "Run PAVA admissible ensemble uncertainty",
-            value=False,
-            disabled=is_busy,
-            help=(
-                "Because exact censoring times between risk-table columns are not uniquely identifiable from a published "
-                "KM plot, this generates multiple plausible IPD datasets (jittering digitization uncertainty via unbiased "
-                "Pool Adjacent Violators isotonic projection, PAVA) and reports empirical 5th–95th percentile intervals "
-                "for Median S(t) and RMST."
-            ),
-        )
-        ens_samples = (
-            int(st.slider("Ensemble draws", 10, 100, 25, step=5, disabled=is_busy))
-            if run_ensemble
-            else 25
         )
 
         # Load current preview image (handles PDF pages cleanly)
@@ -1646,12 +1777,6 @@ def run_streamlit_app() -> None:
     if st.session_state.get("km_pending_action") == "digitize" and preview_img is not None:
         crop_box_frac = st.session_state.get("km_crop_frac")
         page_index = int(st.session_state.get("km_pdf_page", 0))
-        try:
-            lms = parse_landmark_text(landmark_str)
-        except ValueError:
-            st.session_state["km_pending_action"] = None
-            st.error("Landmark times must be comma-separated numbers (e.g. `12, 24`).")
-            st.stop()
 
         prog_bar = sidebar_progress_slot.progress(10, text="Loading offline ONNX models...")
         with st.status("Digitizing figure 100% offline...", expanded=True) as status_box:
@@ -1667,10 +1792,10 @@ def run_streamlit_app() -> None:
                         page_index=page_index,
                         crop_box_frac=crop_box_frac,
                         use_vector_fastpath=use_vector_fastpath,
-                        compare_guyot=compare_guyot,
-                        run_ensemble=run_ensemble,
-                        ensemble_samples=ens_samples,
-                        landmark_times=lms,
+                        compare_guyot=False,
+                        run_ensemble=False,
+                        ensemble_samples=25,
+                        landmark_times=None,
                         curve_type_override=ct_override,
                     )
                 else:
@@ -1684,10 +1809,10 @@ def run_streamlit_app() -> None:
                             page_index=page_index,
                             crop_box_frac=crop_box_frac,
                             use_vector_fastpath=use_vector_fastpath,
-                            compare_guyot=compare_guyot,
-                            run_ensemble=run_ensemble,
-                            ensemble_samples=ens_samples,
-                            landmark_times=lms,
+                            compare_guyot=False,
+                            run_ensemble=False,
+                            ensemble_samples=25,
+                            landmark_times=None,
                             curve_type_override=ct_override,
                         )
                         state.source_path = Path(source_name or "uploaded_figure")
@@ -1707,10 +1832,11 @@ def run_streamlit_app() -> None:
         st.session_state["km_state"] = state
         st.session_state["km_elapsed"] = elapsed
         st.session_state["km_opts"] = {
-            "compare_guyot": compare_guyot,
-            "run_ensemble": run_ensemble,
-            "ensemble_samples": ens_samples,
-            "landmark_times": lms,
+            "compare_guyot": False,
+            "run_ensemble": False,
+            "ensemble_samples": 25,
+            "landmark_times": None,
+            "landmark_str": "",
             "weights_dir": weights_dir_str,
         }
         st.session_state["km_seed_xy"] = None
@@ -1826,7 +1952,7 @@ def run_streamlit_app() -> None:
             for w in state.warnings:
                 st.warning(w)
 
-    # Always-visible pixel-locked closed-loop QC overlay with instant per-layer toggles (exact same size & scale!)
+    # Always-visible zoomable & pannable closed-loop QC overlay with viewport-preserving layer toggles
     cur_rev = int(st.session_state.get("km_state_rev", 0))
     @st.fragment
     def _qc_overlay_fragment() -> None:
@@ -1836,23 +1962,43 @@ def run_streamlit_app() -> None:
         show_cens = tc3.checkbox("Censoring marks (+)", value=True, key="qc_layer_cens", disabled=not show_dig)
         show_box = tc4.checkbox("Panel box", value=True, key="qc_layer_box")
 
-        cache_dict = st.session_state.setdefault("km_cached_qc_layers", {})
-        if st.session_state.get("km_cached_qc_rev") != cur_rev:
-            cache_dict.clear()
-            st.session_state["km_cached_qc_rev"] = cur_rev
-        layer_key = (bool(show_dig), bool(show_ipd), bool(show_box), bool(show_cens))
-        if layer_key not in cache_dict:
-            cache_dict[layer_key] = render_qc_overlay(
+        try:
+            qc_fig = build_qc_plotly_figure(
                 state,
                 show_digitized=bool(show_dig),
                 show_reconstructed=bool(show_ipd),
                 show_panel_box=bool(show_box),
                 show_censor_marks=bool(show_cens),
+                uirevision=f"qc_rev_{cur_rev}",
             )
-        st.image(cache_dict[layer_key], use_container_width=True)
+            st.plotly_chart(
+                qc_fig,
+                use_container_width=True,
+                key="km_qc_plotly_chart",
+                config={
+                    "scrollZoom": True,
+                    "displayModeBar": True,
+                    "modeBarButtonsToRemove": ["zoom2d", "select2d", "lasso2d", "autoScale2d", "toImage"],
+                },
+            )
+        except Exception:
+            cache_dict = st.session_state.setdefault("km_cached_qc_layers", {})
+            if st.session_state.get("km_cached_qc_rev") != cur_rev:
+                cache_dict.clear()
+                st.session_state["km_cached_qc_rev"] = cur_rev
+            layer_key = (bool(show_dig), bool(show_ipd), bool(show_box), bool(show_cens))
+            if layer_key not in cache_dict:
+                cache_dict[layer_key] = render_qc_overlay(
+                    state,
+                    show_digitized=bool(show_dig),
+                    show_reconstructed=bool(show_ipd),
+                    show_panel_box=bool(show_box),
+                    show_censor_marks=bool(show_cens),
+                )
+            st.image(cache_dict[layer_key], use_container_width=True)
         st.caption(
-            "**How to read this QC plot:** Every layer is drawn **directly on top of the original figure image at identical scale**. "
-            "Toggle **Digitized curves**, **Reconstructed IPD**, **Censoring marks (+)**, or **Panel box** off above to compare pixel-for-pixel against the raw underlying lines."
+            "**How to inspect this QC plot:** Drag to **pan**, scroll (or use **+ / −** top-right) to **zoom in**, and double-click to reset. "
+            "Every layer sits directly on top of the original figure at identical scale—toggle layers off above (or click legend items) while zoomed in to compare pixel-for-pixel."
         )
 
     _qc_overlay_fragment()
@@ -2463,6 +2609,51 @@ def run_streamlit_app() -> None:
     with tab_results:
         st.subheader("Digitized Curve & Reconstructed IPD Summaries")
 
+        # Landmark times selector right above Direct Digitized Curve Summaries
+        cur_lm_str = str(opts.get("landmark_str", ""))
+        if not cur_lm_str and opts.get("landmark_times"):
+            cur_lm_str = ", ".join(f"{float(t):g}" for t in opts["landmark_times"])
+        lm_c1, lm_c2 = st.columns([3.6, 1.3])
+        new_lm_str = lm_c1.text_input(
+            "Landmark times (optional, e.g. 12, 24)",
+            value=cur_lm_str,
+            disabled=is_busy,
+            key=f"res_landmark_times_{cur_rev}",
+            help=(
+                "Specific timepoints (in x-axis units, e.g. '12, 24' for 12- and 24-month survival) where you want "
+                "exact survival probabilities S(t) reported side-by-side across every arm so you can verify against "
+                "published landmark numbers. Leave blank to auto-pick 3 shared clean timepoints."
+            ),
+        )
+        lm_c2.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+        apply_lm = lm_c2.button(
+            "Apply Landmarks",
+            use_container_width=True,
+            disabled=is_busy,
+            key=f"res_apply_landmarks_{cur_rev}",
+        )
+        if apply_lm or new_lm_str.strip() != cur_lm_str.strip():
+            try:
+                parsed_lms = parse_landmark_text(new_lm_str)
+            except ValueError:
+                st.error("Landmark times must be comma-separated numbers (e.g. `12, 24`).")
+            else:
+                opts["landmark_times"] = parsed_lms
+                opts["landmark_str"] = new_lm_str.strip()
+                st.session_state["km_opts"] = opts
+                t_lm = time.perf_counter()
+                pipe.run_stage4(
+                    state,
+                    compare_guyot=bool(opts.get("compare_guyot", False)),
+                    run_ensemble=bool(opts.get("run_ensemble", False)),
+                    ensemble_samples=int(opts.get("ensemble_samples", 25)),
+                    landmark_times=parsed_lms,
+                    ref_arm_id=st.session_state.get("km_ref_arm_id"),
+                )
+                st.session_state["km_elapsed"] = time.perf_counter() - t_lm
+                _bump_state_rev()
+                st.rerun()
+
         if state.direct_curve_summaries:
             st.markdown("**Direct Digitized Curve Summaries** *(computed directly from step curves across shared timepoints; no N required)*")
             dir_rows = []
@@ -2562,7 +2753,92 @@ def run_streamlit_app() -> None:
             pw_rows = [format_pairwise_row(c, invert=False) for c in state.pairwise_comparisons]
             st.dataframe(pd.DataFrame(pw_rows), use_container_width=True, hide_index=True)
 
-        if state.arm_results_guyot:
+        # --- On-Demand Sensitivity & Uncertainty Checks (Guyot 2012 & PAVA Ensemble) ---
+        st.divider()
+        st.markdown("**Optional Comparison & Uncertainty Checks**")
+        has_ipd_arms = bool(state.arm_summaries)
+        if not has_ipd_arms:
+            st.caption("Add a risk table or starting N per arm to enable Guyot (2012) comparison and PAVA ensemble uncertainty.")
+
+        cur_guyot = bool(opts.get("compare_guyot", False))
+        cur_ens = bool(opts.get("run_ensemble", False))
+        cur_draws = int(opts.get("ensemble_samples", 25))
+
+        opt_c1, opt_c2, opt_c3 = st.columns([1.8, 2.0, 1.5])
+        want_guyot = opt_c1.checkbox(
+            "Compare side-by-side with Guyot (2012)",
+            value=cur_guyot,
+            disabled=(not has_ipd_arms) or is_busy,
+            key=f"res_compare_guyot_{cur_rev}",
+            help="Run classic Guyot (2012) IPD reconstruction alongside KMDigitize's censoring-aware constrained solver for methodological comparison.",
+        )
+        want_ens = opt_c2.checkbox(
+            "Run PAVA admissible ensemble uncertainty",
+            value=cur_ens,
+            disabled=(not has_ipd_arms) or is_busy,
+            key=f"res_run_ensemble_{cur_rev}",
+            help=(
+                "Because exact censoring times between risk-table columns are not uniquely identifiable from a published "
+                "KM plot, this generates multiple plausible IPD datasets (jittering digitization uncertainty via unbiased "
+                "Pool Adjacent Violators isotonic projection, PAVA) and reports empirical 5th–95th percentile intervals "
+                "for Median S(t) and RMST."
+            ),
+        )
+        want_draws = (
+            int(
+                opt_c3.slider(
+                    "Ensemble draws",
+                    10,
+                    100,
+                    cur_draws,
+                    step=5,
+                    disabled=(not has_ipd_arms) or is_busy,
+                    key=f"res_ens_draws_{cur_rev}",
+                )
+            )
+            if want_ens
+            else cur_draws
+        )
+
+        need_guyot_run = has_ipd_arms and want_guyot and (not cur_guyot or not state.arm_results_guyot)
+        need_guyot_clear = (not want_guyot) and (cur_guyot or bool(state.arm_results_guyot))
+        need_ens_run = has_ipd_arms and want_ens and (
+            not cur_ens or not state.ensemble_results or want_draws != cur_draws
+        )
+        need_ens_clear = (not want_ens) and (cur_ens or bool(state.ensemble_results))
+
+        if need_guyot_run or need_guyot_clear or need_ens_run or need_ens_clear:
+            opts["compare_guyot"] = bool(want_guyot)
+            opts["run_ensemble"] = bool(want_ens)
+            opts["ensemble_samples"] = int(want_draws)
+            st.session_state["km_opts"] = opts
+            if need_guyot_run or need_ens_run:
+                spin_msg = (
+                    f"Running PAVA admissible ensemble ({want_draws} draws)..."
+                    if need_ens_run
+                    else "Running Guyot (2012) comparison..."
+                )
+                with st.spinner(spin_msg):
+                    t_opt = time.perf_counter()
+                    pipe.run_stage4(
+                        state,
+                        compare_guyot=bool(want_guyot),
+                        run_ensemble=bool(want_ens),
+                        ensemble_samples=int(want_draws),
+                        landmark_times=opts.get("landmark_times"),
+                        ref_arm_id=st.session_state.get("km_ref_arm_id"),
+                    )
+                    st.session_state["km_elapsed"] = time.perf_counter() - t_opt
+            else:
+                if need_guyot_clear:
+                    state.arm_results_guyot = []
+                    state.ipd_guyot = None
+                if need_ens_clear:
+                    state.ensemble_results = {}
+            _bump_state_rev()
+            st.rerun()
+
+        if want_guyot and state.arm_results_guyot:
             st.markdown("**Side-by-Side Guyot (2012) Comparison**")
             g_rows = [
                 {
@@ -2577,7 +2853,7 @@ def run_streamlit_app() -> None:
             ]
             st.dataframe(pd.DataFrame(g_rows), use_container_width=True, hide_index=True)
 
-        if state.ensemble_results:
+        if want_ens and state.ensemble_results:
             st.markdown("**PAVA Admissible Ensemble Uncertainty (5th / 50th / 95th Percentiles)**")
             e_rows = []
             for _aid, ens in state.ensemble_results.items():
