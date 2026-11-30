@@ -615,7 +615,7 @@ def test_fix_curves_pin_viterbi_segment_patch_and_apptest_undo() -> None:
     """Verify pin-constrained Viterbi snapping, direct monotonic segment patching, in-place arm fix, and AppTest Undo."""
     from streamlit.testing.v1 import AppTest
 
-    from kmdigitize.app import render_curve_edit_base, render_multi_pin_preview
+    from kmdigitize.app import get_arm_display_label, render_curve_edit_base, render_multi_pin_preview
     from kmdigitize.ml.decoding.step_decoder import (
         decode_monotonic_step_curve,
         eval_step_curve_y_at_x,
@@ -720,6 +720,11 @@ def test_fix_curves_pin_viterbi_segment_patch_and_apptest_undo() -> None:
     pipe = KMDigitizePipeline()
     pipe.recompute_from_edits(state, risk_table=rt)
 
+    # Verify Fix/Add Curves uses the matched Arms & Labels name even when raw arm.label is generic "Arm 1"
+    arm0.label = "Arm 1"
+    pipe.recompute_from_edits(state, risk_table=rt)
+    assert get_arm_display_label(state, 0) == "Drug A"
+
     # Pure preview helpers work cleanly
     assert render_curve_edit_base(state, focus_arm_id=0).size == img.size
     assert render_multi_pin_preview(img, [(60.0, 28.0), (140.0, 42.0)]).size == img.size
@@ -741,7 +746,7 @@ def test_fix_curves_pin_viterbi_segment_patch_and_apptest_undo() -> None:
 
     patched_state = at.session_state["km_state"]
     assert len(patched_state.extracted_arms) == 2  # Replaced IN PLACE (no duplicate arm!)
-    assert patched_state.extracted_arms[0].label == "Drug A"  # Label preserved!
+    assert get_arm_display_label(patched_state, 0) == "Drug A"  # Arms & Labels name preserved!
     assert abs((eval_step_curve_y_at_x(patched_state.extracted_arms[0].steps_px, 140.0) or 0.0) - 48.0) < 1e-6
     assert len(at.session_state["km_curve_undo_stack"]) == 1
 

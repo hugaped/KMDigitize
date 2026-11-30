@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import inspect
 import io
 import json
 import tempfile
@@ -40,6 +41,18 @@ from kmdigitize.pipeline import (
 from kmdigitize.reconstruction.stats import compute_study_summary
 
 OVERLAY_PALETTE = ["#E63946", "#1D3557", "#2A9D8F", "#F4A261", "#7B2CBF", "#264653"]
+OVERLAY_COLOR_NAMES = ["Red", "Navy", "Teal", "Orange", "Purple", "Slate"]
+
+
+def get_arm_display_label(state: DigitizationState, arm_id: int) -> str:
+    """Return the exact display label shown in Arms & Labels / QC Overlay for ``arm_id``."""
+    for m in state.arm_matches:
+        if m.arm_id == arm_id and m.arm_label:
+            return str(m.arm_label)
+    for idx, a in enumerate(state.extracted_arms):
+        if a.arm_id == arm_id:
+            return str(a.label or f"Arm {idx + 1}")
+    return f"Arm {arm_id + 1}"
 
 LOCAL_EXAMPLES: dict[str, str] = {
     "NICE TA876 — CheckMate 816 EFS (2 arms)": "benchmarks/nice_ta/ta876_imgs/flate_007_1191x557.png",
@@ -1077,7 +1090,7 @@ def run_streamlit_app() -> None:
             st.session_state["uploader_nonce"] += 1
 
     @st.cache_resource(show_spinner="Loading offline ONNX models...")
-    def _load_pipeline(weights_dir_str: str) -> KMDigitizePipeline:
+    def _load_pipeline(weights_dir_str: str, _api_rev: int = 2) -> KMDigitizePipeline:
         return KMDigitizePipeline(weights_dir=Path(weights_dir_str))
 
     is_busy = st.session_state.get("km_pending_action") is not None
@@ -1868,7 +1881,16 @@ def run_streamlit_app() -> None:
             st.session_state["km_curve_undo_stack"] = undo_stack[-10:]
 
             prev_n_arms = len(state.extracted_arms)
-            target_lbl = next((a.label for a in state.extracted_arms if a.arm_id == fix_aid), "New Arm") if fix_aid is not None else "New Arm"
+            target_lbl = get_arm_display_label(state, fix_aid) if fix_aid is not None else "New Arm"
+            if "fix_arm_id" not in inspect.signature(pipe.recompute_from_edits).parameters:
+                st.session_state["km_curve_undo_stack"].pop()
+                st.session_state["km_pending_action"] = None
+                st.session_state["km_pending_curve_edit"] = None
+                st.error(
+                    "The KMDigitize backend (`pipeline.py`) was updated while this Streamlit server was already running. "
+                    "Please stop Streamlit (`Ctrl+C` in your terminal) and restart `streamlit run app.py` so Python loads the updated curve-fixing engine."
+                )
+                st.stop()
             status_title = (
                 f"Patching segment on {target_lbl} ({len(pins_req)} pins)..."
                 if pin_mode_req == "manual_patch"
@@ -1897,10 +1919,11 @@ def run_streamlit_app() -> None:
                 if fix_aid is not None:
                     upd = next((a for a in state.extracted_arms if a.arm_id == fix_aid), None)
                     if upd is not None and len(upd.steps_px) >= 2:
+                        upd_lbl = get_arm_display_label(state, upd.arm_id)
                         action_word = "Patched segment on" if pin_mode_req == "manual_patch" else "Updated"
                         st.session_state["km_seed_feedback"] = (
                             "success",
-                            f"{action_word} **{upd.label}** in place ({len(upd.steps_px)} step vertices, "
+                            f"{action_word} **{upd_lbl}** in place ({len(upd.steps_px)} step vertices, "
                             f"t = {float(np.min(upd.times)):.1f}–{float(np.max(upd.times)):.1f}) in {dt_ed:.2f}s. "
                             "Label & risk-table mapping preserved — click **Undo Last Curve Edit** anytime to revert.",
                         )
@@ -2200,10 +2223,11 @@ def run_streamlit_app() -> None:
         def _curve_editor_fragment() -> None:
             img_w, img_h = state.image.size
             arm_opts: list[int] = [a.arm_id for a in state.extracted_arms] + [-1]
-            arm_lbl_map: dict[int, str] = {
-                a.arm_id: f"Fix in place: Arm {i + 1} — {a.label}"
-                for i, a in enumerate(state.extracted_arms)
-            }
+            arm_lbl_map: dict[int, str] = {}
+            for i, a in enumerate(state.extracted_arms):
+                disp_name = get_arm_display_label(state, a.arm_id)
+                col_name = OVERLAY_COLOR_NAMES[i % len(OVERLAY_COLOR_NAMES)]
+                arm_lbl_map[a.arm_id] = f"Fix in place: {disp_name} ({col_name})"
             arm_lbl_map[-1] = "+ Add New Curve"
 
             saved_target = st.session_state.get("km_edit_target_arm_id")
@@ -2264,6 +2288,27 @@ def run_streamlit_app() -> None:
                 st.rerun(scope="app")
 
             focus_arm_id: Optional[int] = None if int(saved_target) == -1 else int(saved_target)
+
+            # Colour-matched Arm Legend strip (identical labels & colours to Arms & Labels + QC Overlay!)
+            if state.extracted_arms:
+                chips = ["<div style='display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 8px 0;align-items:center;'>"]
+                for i, a in enumerate(state.extracted_arms):
+                    disp_name = get_arm_display_label(state, a.arm_id)
+                    c_hex = OVERLAY_PALETTE[i % len(OVERLAY_PALETTE)]
+                    is_f = focus_arm_id is not None and a.arm_id == focus_arm_id
+                    is_dim = focus_arm_id is not None and not is_f
+                    border_css = f"2px solid {c_hex}" if is_f else "1px solid rgba(0,0,0,0.12)"
+                    bg_css = "#FFFFFF" if is_f else ("#F8F9FA" if is_dim else "#FFFFFF")
+                    op_css = "0.55" if is_dim else "1.0"
+                    sw_col = "#9BA5B2" if is_dim else c_hex
+                    chips.append(
+                        f"<span style='display:inline-flex;align-items:center;gap:6px;padding:3px 9px;"
+                        f"border-radius:6px;border:{border_css};background:{bg_css};opacity:{op_css};font-size:12.5px;'>"
+                        f"<span style='width:11px;height:11px;border-radius:3px;background:{sw_col};display:inline-block;'></span>"
+                        f"<span>{'<strong>' + disp_name + '</strong> (editing)' if is_f else disp_name}</span></span>"
+                    )
+                chips.append("</div>")
+                st.markdown("".join(chips), unsafe_allow_html=True)
 
             # Cache the focus-highlighted base image + PNG URI per (state_rev, focus_arm_id)
             cache_key = (cur_rev, focus_arm_id)
