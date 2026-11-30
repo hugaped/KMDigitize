@@ -594,3 +594,18 @@ def test_pdf_and_multipanel_scanner_splitting_filtering_and_apptest() -> None:
     assert at.session_state["km_scan_selected_id"] == pdf_cands[1].candidate_id
     assert at.session_state["km_pdf_page"] == pdf_cands[1].page_index
     assert at.session_state["km_crop_frac"] == pdf_cands[1].crop_box_frac
+
+    # 5. Live end-to-end AppTest clicking "Auto-Detect / Split Panels" (verifies real KMDigitizePipeline.stage1 path!)
+    esc_path = Path("benchmarks/pmc_domains/images/cardiology_PMC10966276_ehf214665-fi.jpg")
+    if Path("weights/stage1_layout.onnx").exists() and esc_path.exists():
+        at_live = AppTest.from_file("app.py", default_timeout=30)
+        at_live.run()
+        at_live.sidebar.radio[0].set_value("Local Benchmark Example").run()
+        esc_opt = next(o for o in at_live.sidebar.selectbox[0].options if "ESC" in o)
+        at_live.sidebar.selectbox[0].set_value(esc_opt).run()
+        split_btns = [b for b in at_live.button if "Auto-Detect / Split Panels" in b.label]
+        assert split_btns, "Expected 'Auto-Detect / Split Panels' button"
+        split_btns[0].click().run()
+        assert not at_live.exception, f"Live panel scan exception: {at_live.exception}"
+        live_cands = at_live.session_state["km_scan_candidates"]
+        assert live_cands is not None and len(live_cands) == 3

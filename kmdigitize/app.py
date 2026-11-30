@@ -1261,7 +1261,7 @@ def run_streamlit_app() -> None:
             t0 = time.perf_counter()
             try:
                 pipe = _load_pipeline(weights_dir_str)
-                s1 = pipe._get_stage1()
+                s1 = pipe.stage1
 
                 def _on_scan_progress(done: int, total: int, page_1idx: int, found_so_far: int) -> None:
                     frac_p = int(round(100.0 * done / max(1, total)))
@@ -1317,7 +1317,7 @@ def run_streamlit_app() -> None:
             t0 = time.perf_counter()
             try:
                 pipe = _load_pipeline(weights_dir_str)
-                s1 = pipe._get_stage1()
+                s1 = pipe.stage1
                 found_cands = detect_panel_candidates_on_image(preview_img, stage1_detector=s1, page_index=0)
             except Exception as exc:
                 st.session_state["km_pending_action"] = None
