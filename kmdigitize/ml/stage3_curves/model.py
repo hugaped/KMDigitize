@@ -47,13 +47,20 @@ def propose_arm_seeds_from_pass1(
     sep_mask = xs_s >= int(W * 0.25)
     pool_idx = np.where(sep_mask)[0] if int(np.sum(sep_mask)) >= 20 else np.arange(len(xs_s))
 
-    # Greedy farthest-point seeding in cosine embedding space
+    # Greedy farthest-point seeding in cosine embedding space.
+    # Start at the median-y foreground pixel (not pool_idx[0], which is the topmost pixel in the panel
+    # and often sits on a top-margin table border or legend swatch!), and over-cluster slightly when
+    # n_arms_hint is known so small non-curve outlier blobs cannot steal a seed slot from a real arm.
     max_k = n_arms_hint if n_arms_hint is not None else 6
-    centers: list[np.ndarray] = [embs[pool_idx[0]]]
-    for _ in range(1, max_k):
+    search_k = min(6, max_k + 2) if n_arms_hint is not None else max_k
+    init_idx = int(pool_idx[len(pool_idx) // 2])
+    centers: list[np.ndarray] = [embs[init_idx]]
+    for _ in range(1, search_k):
         sims = np.max(embs[pool_idx] @ np.stack(centers, axis=1), axis=1)
         farthest_local = int(np.argmin(sims))
         if n_arms_hint is None and float(sims[farthest_local]) > merge_cos_thresh:
+            break
+        if n_arms_hint is not None and len(centers) >= n_arms_hint and float(sims[farthest_local]) > merge_cos_thresh:
             break
         centers.append(embs[pool_idx[farthest_local]])
 
@@ -70,8 +77,9 @@ def propose_arm_seeds_from_pass1(
                 v /= max(float(np.linalg.norm(v)), 1e-8)
                 C[k] = v
 
-    # Pick one canonical seed pixel per valid cluster: highest margin (best sim - second-best sim) in right half
-    seeds: list[tuple[float, float]] = []
+    # Pick one canonical seed pixel per valid cluster: rank by cluster pixel mass when over-clustered
+    # so large real KM curves always beat tiny unmasked legend swatches or table-border lines!
+    scored_seeds: list[tuple[int, float, float]] = []
     sims_all = embs @ C.T
     for k in range(len(C)):
         m = np.where(labels == k)[0]
@@ -85,8 +93,13 @@ def propose_arm_seeds_from_pass1(
         # Slight preference for x in [0.35W, 0.85W] to stay clear of t=0 overlap and noisy tail ends
         x_bonus = 0.15 * np.exp(-0.5 * (((xs_s[m] / max(W, 1)) - 0.60) / 0.25) ** 2)
         best_i = m[int(np.argmax(margins + x_bonus))]
-        seeds.append((float(xs_s[best_i]), float(ys_s[best_i])))
+        scored_seeds.append((int(len(m)), float(xs_s[best_i]), float(ys_s[best_i])))
 
+    if n_arms_hint is not None and len(scored_seeds) > n_arms_hint:
+        scored_seeds.sort(key=lambda t: t[0], reverse=True)
+        scored_seeds = scored_seeds[:n_arms_hint]
+
+    seeds: list[tuple[float, float]] = [(sx, sy) for _, sx, sy in scored_seeds]
     # Sort seeds top-to-bottom by y for deterministic ordering
     seeds.sort(key=lambda pt: pt[1])
     return seeds

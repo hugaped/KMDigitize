@@ -311,3 +311,175 @@ def test_wpd_flagged_arm_and_null_risk_table_cells(tmp_path: Path) -> None:
     assert rows[0].pred_hr is not None and 0.4 < rows[0].pred_hr < 0.9
     assert rows[0].rt_cell_exact_rate == 1.0  # 9/9 non-null GT cells matched
     assert (out / "qc_plots" / "lyles_test_qc.png").exists()
+
+
+def test_p0_full_span_mae_nmae_and_rt_precision_f1() -> None:
+    """Verify full-span MAE catches tail truncation, nMAE scales CumInc by peak, and RT penalizes extra cols."""
+    # 1. Prematurely truncated survival arm (matches perfectly on [0, 6] then drops to 0.10 in ref)
+    t_ref = np.array([0.0, 6.0, 12.0, 24.0])
+    s_ref = np.array([1.0, 0.80, 0.30, 0.10])
+    t_pred = np.array([0.0, 6.0])
+    s_pred = np.array([1.0, 0.80])
+    cm = compute_curve_agreement(t_ref, s_ref, t_pred, s_pred, curve_type="survival")
+    assert cm["mae"] < 1e-6                  # Overlap MAE hides truncation completely
+    # Right-continuous step: 0 err on [0,12), 0.50 err on [12,24) -> exact full-span MAE ~ 0.25
+    assert abs(cm["full_span_mae"] - 0.25) < 0.01
+    assert abs(cm["nmae"] - cm["full_span_mae"]) < 1e-6  # Survival divides by 1.0
+    assert abs(cm["x_span_coverage"] - 0.25) < 1e-6
+
+    # 2. Low-incidence CumInc (peak 5%: right-continuous step has 0 err on [0,12) and 0.0125 on [12,24) -> MAE=0.00625, nMAE=12.5%!)
+    f_ref = np.array([0.0, 0.025, 0.050])
+    f_pred = np.array([0.0, 0.0125, 0.025])
+    cm_ci = compute_curve_agreement(np.array([0.0, 12.0, 24.0]), f_ref, np.array([0.0, 12.0, 24.0]), f_pred, curve_type="cuminc")
+    assert abs(cm_ci["full_span_mae"] - 0.00625) < 0.001   # Raw MAE looks "sub-1%"
+    assert abs(cm_ci["nmae"] - 0.125) < 0.01               # Relative nMAE exposes 12.5% error vs 5% peak
+
+    # 3. Hallucinated extra risk-table columns penalized by precision & F1 (mcclung2001 pattern)
+    gt_rt = {
+        "timepoints": [0.0, 12.0, 24.0, 36.0],
+        "rows": [
+            {"label": "Placebo", "counts": [1821, 1526, 1339, 1210]},
+            {"label": "Risedronate", "counts": [3624, 3040, 2681, 2464]},
+        ],
+    }
+    pred_rt = {
+        "timepoints": [0.0, 12.0, 15.0, 18.0, 24.0, 33.0, 36.0],
+        "rows": [
+            {"label": "Risedronate", "counts": [3624, 3040, None, None, 2681, 2, 2464]},
+            {"label": "Placebo", "counts": [1821, 1526, 6, None, 1339, 1, 1210]},
+        ],
+    }
+    rt = evaluate_risk_table(gt_rt, pred_rt)
+    assert rt["rt_timepoint_recall"] == 1.0
+    assert abs(rt["rt_timepoint_precision"] - (4.0 / 7.0)) < 1e-6
+    assert rt["rt_extra_cols"] == 3
+    assert rt["rt_cell_exact_rate"] == 1.0
+    assert abs(rt["rt_cell_precision"] - (8.0 / 11.0)) < 1e-6
+    assert rt["rt_cell_f1"] < 0.85
+
+
+def test_p0_degenerate_cox_rejection_strict_tier_a_and_tier_b_fallback(tmp_path: Path) -> None:
+    """Verify 0-event separation & non-converged pw_list[0] rejection, Strict Tier A label-swap detection,
+    Tier B paper-N fallback when printed RT OCR fails (with tot_events > 100), and ITT aggregation.
+    """
+    from kmdigitize.eval_benchmark import aggregate_benchmark_metrics
+
+    t = np.linspace(0.0, 24.0, 25)
+    s_act = np.exp(-0.03 * t)
+    s_ref = np.exp(-0.05 * t)
+
+    # True HR with N=250 per arm, tot_events > 100 (previously crashed Tier B when n_fallback=100!)
+    ipd_a = reconstruct_ipd_guyot(t, s_act, n_init_fallback=250, total_events=125, arm_id=1, arm_label="DrugA").ipd
+    ipd_r = reconstruct_ipd_guyot(t, s_ref, n_init_fallback=250, total_events=170, arm_id=0, arm_label="Control").ipd
+    true_hr, lo_hr, hi_hr, _ = cox_ph_two_arms(
+        ipd_r["time"].to_numpy(), ipd_r["status"].to_numpy(),
+        ipd_a["time"].to_numpy(), ipd_a["status"].to_numpy(),
+    )
+    _write_curve(tmp_path / "ref_curves" / "f_sep__DrugA.csv", t.tolist(), s_act.tolist())
+    _write_curve(tmp_path / "ref_curves" / "f_sep__Control.csv", t.tolist(), s_ref.tolist())
+
+    spec_sep = {
+        "id": "f_sep",
+        "domain": "oncology",
+        "sub_domain": "nsclc_pfs",
+        "study": "SepTrial",
+        "image": "dummy.png",
+        "curve_type": "survival",
+        "n_arms": 2,
+        "has_printed_risk_table": True,
+        "comparisons": [
+            {
+                "active_arm": "DrugA",
+                "ref_arm": "Control",
+                "effect_type": "HR",
+                "published_effect": float(true_hr),
+                "published_ci": [float(lo_hr), float(hi_hr)],
+            }
+        ],
+        "arms": [
+            {"label": "DrugA", "ref_curve_csv": "ref_curves/f_sep__DrugA.csv", "n": 250, "tot_events": 125},
+            {"label": "Control", "ref_curve_csv": "ref_curves/f_sep__Control.csv", "n": 250, "tot_events": 170},
+        ],
+    }
+
+    # Case 1: 0 events in Control IPD + non-converged pw_list[0] with HR=1.0 + missing printed RT OCR
+    curves_df = pd.concat([
+        pd.DataFrame({"arm_id": 0, "arm_label": "Control", "time": t, "value": s_ref}),
+        pd.DataFrame({"arm_id": 1, "arm_label": "DrugA", "time": t, "value": s_act}),
+    ])
+    ipd_zero_ev = pd.DataFrame({
+        "arm_id": [0, 0, 1, 1],
+        "arm_label": ["Control", "Control", "DrugA", "DrugA"],
+        "time": [10.0, 20.0, 5.0, 15.0],
+        "status": [0, 0, 1, 1],
+    })
+    summary_sep = {
+        "source_kind": "raster_ml",
+        "curve_type": "survival",
+        "needs_review": True,
+        "calibration": {"y_scale": "proportion"},
+        "direct_curve_summaries": [
+            {"arm_id": 0, "arm_label": "Control", "median": None, "landmarks": {}},
+            {"arm_id": 1, "arm_label": "DrugA", "median": None, "landmarks": {}},
+        ],
+        "arm_summaries": [],
+        "risk_table": None,  # Printed RT failed OCR!
+        "pairwise_comparisons": [
+            {
+                "ref_arm_id": 0,
+                "ref_arm_label": "Control",
+                "comp_arm_id": 1,
+                "comp_arm_label": "DrugA",
+                "hazard_ratio": 1.0,
+                "hr_ci_lower": 0.0,
+                "hr_ci_upper": float("inf"),
+                "cox_converged": False,
+            }
+        ],
+    }
+    m1, comps1 = evaluate_figure_detailed(spec_sep, summary_sep, ipd_df=ipd_zero_ev, curves_df=curves_df, base_dir=tmp_path)
+    assert len(comps1) == 1
+    assert comps1[0].auto_tier_a_hr is None            # Rejected 0-event separation & non-converged HR=1.0!
+    assert comps1[0].auto_tier_a_separated is True
+    assert comps1[0].auto_tier_a_strict_hr is None
+    # Tier B falls back to paper N=250 + tot_events (125/170) with constrained IPD -> recovers true HR!
+    assert comps1[0].auto_tier_b_hr is not None
+    assert abs(comps1[0].auto_tier_b_hr - true_hr) / true_hr < 0.15
+
+    # Case 2: Swapped text labels on valid IPD -> Tier A Strict catches swap (1/HR), Oracle fixes it
+    ipd_swapped = pd.concat([
+        ipd_r.assign(arm_id=0, arm_label="DrugA"),      # Control curve mislabeled as DrugA!
+        ipd_a.assign(arm_id=1, arm_label="Control"),    # DrugA curve mislabeled as Control!
+    ])
+    curves_swapped = pd.concat([
+        pd.DataFrame({"arm_id": 0, "arm_label": "DrugA", "time": t, "value": s_ref}),
+        pd.DataFrame({"arm_id": 1, "arm_label": "Control", "time": t, "value": s_act}),
+    ])
+    summary_swapped = {
+        "source_kind": "raster_ml",
+        "curve_type": "survival",
+        "needs_review": False,
+        "calibration": {"y_scale": "proportion"},
+        "direct_curve_summaries": [
+            {"arm_id": 0, "arm_label": "DrugA", "median": None, "landmarks": {}},
+            {"arm_id": 1, "arm_label": "Control", "median": None, "landmarks": {}},
+        ],
+        "arm_summaries": [],
+        "pairwise_comparisons": [],
+    }
+    m2, comps2 = evaluate_figure_detailed(spec_sep, summary_swapped, ipd_df=ipd_swapped, curves_df=curves_swapped, base_dir=tmp_path)
+    assert comps2[0].auto_tier_a_label_status == "swapped_vs_oracle"
+    assert comps2[0].auto_tier_a_hr is not None and abs(comps2[0].auto_tier_a_hr - true_hr) < 1e-4
+    assert comps2[0].auto_tier_a_strict_hr is not None
+    assert abs(comps2[0].auto_tier_a_strict_hr - (1.0 / true_hr)) < 1e-4
+
+    # Verify ITT aggregation across both comparisons (n_total = 2, n_evaluated = 1 for Tier A)
+    agg = aggregate_benchmark_metrics([m1, m2], comparisons=comps1 + comps2)
+    ta = agg["hr_comparison_hr_only"]["auto_tier_a"]
+    assert ta["n_total"] == 2
+    assert ta["n_evaluated"] == 1
+    assert ta["n_separated"] == 1
+    assert abs(ta["within_10pct_rate"] - 1.0) < 1e-6
+    assert abs(ta["itt_within_10pct_rate"] - 0.5) < 1e-6
+    assert "auto_tier_a_strict" in agg["hr_comparison_hr_only"]
+    assert "oncology" in agg["hr_comparison_hr_only_by_domain"]

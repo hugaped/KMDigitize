@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -44,12 +45,16 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import linear_sum_assignment
 
+from kmdigitize.ml.stage2_ocr.calibration import y_scale_divisor
 from kmdigitize.pipeline import KMDigitizePipeline, _text_similarity, export_outputs
+from kmdigitize.reconstruction.constrained_ipd import reconstruct_ipd_constrained
 from kmdigitize.reconstruction.guyot import reconstruct_ipd_guyot
 from kmdigitize.reconstruction.stats import compute_study_summary, cox_ph_two_arms
 
 
 _TRAPZ = getattr(np, "trapezoid", getattr(np, "trapz", None))
+_GENERIC_ARM_RE = re.compile(r"^\s*arm\s*\d+\s*$", re.IGNORECASE)
+_COX_SEPARATION_LOG_HR_LIMIT = 9.5  # cox_ph_two_arms clamps beta to [-10, 10]
 
 
 @dataclass
@@ -70,14 +75,24 @@ class ComparisonEvalRecord:
     wpd_log_abs_err: Optional[float] = None
     wpd_rel_err_pct: Optional[float] = None
     wpd_in_pub_ci: Optional[bool] = None
+    # Tier A Strict: zero-touch orientation using KMDigitize's own text labels only (no WPD oracle)
+    auto_tier_a_strict_hr: Optional[float] = None
+    auto_tier_a_strict_log_abs_err: Optional[float] = None
+    auto_tier_a_strict_rel_err_pct: Optional[float] = None
+    auto_tier_a_strict_in_pub_ci: Optional[bool] = None
+    auto_tier_a_label_status: str = "unmatched"
+    # Tier A Oracle-Oriented: WPD-curve matched arm identity (isolates curve/IPD fidelity from label swaps)
     auto_tier_a_hr: Optional[float] = None
     auto_tier_a_log_abs_err: Optional[float] = None
     auto_tier_a_rel_err_pct: Optional[float] = None
     auto_tier_a_in_pub_ci: Optional[bool] = None
+    auto_tier_a_separated: bool = False
+    # Tier B: Auto curves + paper N/events whenever OCR risk table is unavailable or external tot_events exist
     auto_tier_b_hr: Optional[float] = None
     auto_tier_b_log_abs_err: Optional[float] = None
     auto_tier_b_rel_err_pct: Optional[float] = None
     auto_tier_b_in_pub_ci: Optional[bool] = None
+    auto_tier_b_separated: bool = False
     hitl_hr: Optional[float] = None
     hitl_log_abs_err: Optional[float] = None
     hitl_rel_err_pct: Optional[float] = None
@@ -105,15 +120,21 @@ class FigureEvalMetrics:
     gt_n_ref_curves: int = 0
     pred_n_arms: int = 0
     arm_count_exact: bool = False
+    n_missed_gt_arms: int = 0
+    n_extra_pred_arms: int = 0
     x_residual_px: Optional[float] = None
     y_residual_px: Optional[float] = None
     needs_review: bool = False
     # Full-curve fidelity vs reference CSVs
-    curve_mae: Optional[float] = None
-    curve_max_err: Optional[float] = None
+    curve_mae: Optional[float] = None                  # Overlap [0, min(t_ref_max, t_pred_max)] MAE
+    curve_full_span_mae: Optional[float] = None        # Full-span [0, t_ref_max] MAE (flat carry-forward)
+    curve_nmae: Optional[float] = None                 # Full-span MAE / y_scale_ref (CumInc peak or 1.0)
+    curve_max_err: Optional[float] = None              # Overlap max abs error
+    curve_full_span_max_err: Optional[float] = None    # Full-span max abs error
     curve_rmst_abs_diff: Optional[float] = None
     curve_rmst_rel_pct: Optional[float] = None
-    x_span_coverage: Optional[float] = None
+    x_span_coverage: Optional[float] = None            # Mean X-span coverage across matched arms
+    min_arm_x_span_coverage: Optional[float] = None    # Worst-arm X-span coverage (catches single-arm truncation)
     # Landmark & median accuracy
     direct_landmark_mae: Optional[float] = None
     ipd_landmark_mae: Optional[float] = None
@@ -125,17 +146,23 @@ class FigureEvalMetrics:
     rt_detected: Optional[bool] = None
     rt_row_count_exact: Optional[bool] = None
     rt_timepoint_recall: Optional[float] = None
-    rt_cell_exact_rate: Optional[float] = None
+    rt_timepoint_precision: Optional[float] = None
+    rt_extra_cols: Optional[int] = None
+    rt_cell_exact_rate: Optional[float] = None         # Cell recall over non-null GT cells
+    rt_cell_precision: Optional[float] = None          # Exact cells / total non-null predicted cells
+    rt_cell_f1: Optional[float] = None                 # Harmonic mean of cell recall & precision
     rt_cell_mae: Optional[float] = None
+    rt_cell_median_ae: Optional[float] = None
     rt_n0_exact_rate: Optional[float] = None
-    # Primary comparison HR metrics (backward-compatible fields + Tier B / WPD / HITL)
+    # Primary comparison HR metrics (backward-compatible fields + Strict / Tier B / WPD / HITL)
     effect_type: Optional[str] = None
     gt_hr: Optional[float] = None
     wpd_hr: Optional[float] = None
-    pred_hr: Optional[float] = None                  # Tier A (zero-touch auto) or saved_pred HR
+    pred_hr_strict: Optional[float] = None           # Tier A Strict (text-only orientation, zero WPD oracle)
+    pred_hr: Optional[float] = None                  # Tier A Oracle-Oriented (or saved_pred HR)
     log_hr_abs_err: Optional[float] = None
     hr_rel_err_pct: Optional[float] = None
-    tier_b_hr: Optional[float] = None                # Tier B (auto curve + unprinted paper N/events)
+    tier_b_hr: Optional[float] = None                # Tier B (auto curve + paper N/events fallback)
     tier_b_log_hr_abs_err: Optional[float] = None
     tier_b_hr_rel_err_pct: Optional[float] = None
     hitl_hr: Optional[float] = None
@@ -185,25 +212,25 @@ def compute_curve_agreement(
     curve_type: str = "survival",
     n_grid: int = 500,
 ) -> dict[str, float]:
-    """Compute full-curve L1 MAE, max error, RMST diff, and X-span coverage over overlapping range."""
+    """Compute overlap and full-span L1 MAE, scale-normalized MAE (nMAE), max error, RMST diff, and X-span coverage."""
+    nan_out = {
+        "mae": float("nan"),
+        "full_span_mae": float("nan"),
+        "nmae": float("nan"),
+        "max_err": float("nan"),
+        "full_span_max_err": float("nan"),
+        "rmst_abs_diff": float("nan"),
+        "rmst_rel_pct": float("nan"),
+        "x_span_coverage": 0.0,
+    }
     if t_ref.size < 2 or t_pred.size < 2:
-        return {
-            "mae": float("nan"),
-            "max_err": float("nan"),
-            "rmst_abs_diff": float("nan"),
-            "rmst_rel_pct": float("nan"),
-            "x_span_coverage": 0.0,
-        }
+        return nan_out
     t_ref_max = float(np.max(t_ref))
     t_pred_max = float(np.max(t_pred))
     if t_ref_max <= 1e-9 or t_pred_max <= 1e-9:
-        return {
-            "mae": float("nan"),
-            "max_err": float("nan"),
-            "rmst_abs_diff": float("nan"),
-            "rmst_rel_pct": float("nan"),
-            "x_span_coverage": 0.0,
-        }
+        return nan_out
+
+    # 1. Overlap range [0, min(t_ref_max, t_pred_max)] (backward-compatible)
     tau = min(t_ref_max, t_pred_max)
     cov = float(tau / t_ref_max)
     t_grid = np.linspace(0.0, tau, n_grid, dtype=np.float64)
@@ -218,9 +245,25 @@ def compute_curve_agreement(
     rmst_p = float(_TRAPZ(sp, t_grid))
     rmst_diff = abs(rmst_p - rmst_r)
     rmst_rel = 100.0 * rmst_diff / max(rmst_r, 1e-6)
+
+    # 2. Full reference span [0, t_ref_max] with flat step carry-forward past t_pred_max
+    t_full = np.linspace(0.0, t_ref_max, n_grid, dtype=np.float64)
+    vr_full = evaluate_step_curve(t_ref, v_ref, t_full, curve_type=curve_type)
+    vp_full = evaluate_step_curve(t_pred, v_pred, t_full, curve_type=curve_type)
+    diff_full = np.abs(vp_full - vr_full)
+    full_span_mae = float(np.mean(diff_full))
+    full_span_max_err = float(np.max(diff_full))
+
+    # Scale-normalized full-span MAE: peak incidence for CumInc, 1.0 for Survival
+    y_scale_ref = float(max(0.01, float(np.max(v_ref)))) if curve_type == "cuminc" else 1.0
+    nmae = float(full_span_mae / y_scale_ref)
+
     return {
         "mae": mae,
+        "full_span_mae": full_span_mae,
+        "nmae": nmae,
         "max_err": max_err,
+        "full_span_max_err": full_span_max_err,
         "rmst_abs_diff": rmst_diff,
         "rmst_rel_pct": rmst_rel,
         "x_span_coverage": cov,
@@ -269,7 +312,10 @@ def _load_pred_curves(
         lbl = str(grp["arm_label"].iloc[0]) if "arm_label" in grp.columns else f"Arm {aid + 1}"
         t = grp["time"].to_numpy(dtype=np.float64)
         v = grp["value"].to_numpy(dtype=np.float64)
-        if y_scale == "percent" or (y_scale is None and v.size > 0 and float(np.nanmax(v)) > 1.5):
+        div = y_scale_divisor(y_scale)
+        if div > 1.0:
+            v = v / div
+        elif y_scale is None and v.size > 0 and float(np.nanmax(v)) > 1.5:
             v = v / 100.0
         v = np.clip(v, 0.0, 1.0)
         # If pipeline auto-detected opposite curve_type from GT, values in curves.csv are still raw
@@ -287,7 +333,7 @@ def _match_gt_to_pred_arms(
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """Match ground-truth arm records 1-to-1 with predicted arm records.
 
-    Uses full-curve L1 proximity + label similarity when reference & predicted curves are
+    Uses full-span curve L1 proximity + label similarity when reference & predicted curves are
     available (handles generic labels like 'Arm 1'/'Arm 2' and partial reference subsets cleanly),
     falling back to label + landmark similarity otherwise.
     """
@@ -309,7 +355,7 @@ def _match_gt_to_pred_arms(
                 cm = compute_curve_agreement(
                     rc[0], rc[1], pc["time"], pc["value"], curve_type=curve_type, n_grid=200
                 )
-                mae = cm["mae"]
+                mae = cm["full_span_mae"] if np.isfinite(cm["full_span_mae"]) else cm["mae"]
                 cov = cm["x_span_coverage"]
                 if np.isfinite(mae):
                     c_sim = float(np.exp(-8.0 * mae)) * (0.5 + 0.5 * min(1.0, cov))
@@ -329,6 +375,87 @@ def _match_gt_to_pred_arms(
     return [(gt_arms[int(r)], pred_arms[int(c)]) for r, c in zip(r_ind.tolist(), c_ind.tolist())]
 
 
+def _orient_pair_text_only(
+    act_lbl: str,
+    ref_lbl: str,
+    pred_arm_labels: dict[int, str],
+    oracle_aid_act: Optional[int] = None,
+    oracle_aid_ref: Optional[int] = None,
+) -> tuple[Optional[int], Optional[int], str]:
+    """Resolve `(aid_ref, aid_act)` using ONLY KMDigitize's own arm text labels (zero WPD oracle).
+
+    Returns ``(aid_ref, aid_act, label_status)`` where ``label_status`` is one of:
+      - ``"text_matched"``: unambiguous text match (and agrees with oracle if provided)
+      - ``"swapped_vs_oracle"``: unambiguous text match that inverted ref/active relative to oracle
+      - ``"ambiguous_generic"``: generic placeholder labels ('Arm 1'/'Arm 2') or tied text similarity
+      - ``"unmatched"``: insufficient text similarity to orient the comparison without WPD curves
+    """
+    if not act_lbl or not ref_lbl or len(pred_arm_labels) < 2:
+        return None, None, "unmatched"
+
+    aids = sorted(pred_arm_labels.keys())
+    # Ignore generic placeholders ('Arm 1', 'Arm 2', ...) as non-informative text
+    non_generic = {
+        aid: str(lbl)
+        for aid, lbl in pred_arm_labels.items()
+        if lbl and not _GENERIC_ARM_RE.match(str(lbl))
+    }
+    if not non_generic:
+        return None, None, "ambiguous_generic"
+
+    def _sim(gt_s: str, pred_s: str) -> float:
+        if not pred_s or _GENERIC_ARM_RE.match(pred_s):
+            return 0.0
+        return float(_text_similarity(gt_s, pred_s))
+
+    # Build 2 x P similarity matrix: row 0 = ref_lbl, row 1 = act_lbl
+    sim_mat = np.zeros((2, len(aids)), dtype=np.float64)
+    for j, aid in enumerate(aids):
+        lbl = pred_arm_labels[aid]
+        sim_mat[0, j] = _sim(ref_lbl, lbl)
+        sim_mat[1, j] = _sim(act_lbl, lbl)
+
+    r_ind, c_ind = linear_sum_assignment(-sim_mat)
+    assigned = {int(r): (aids[int(c)], float(sim_mat[int(r), int(c)])) for r, c in zip(r_ind.tolist(), c_ind.tolist())}
+    if 0 not in assigned or 1 not in assigned:
+        return None, None, "unmatched"
+
+    ref_aid, ref_sim = assigned[0]
+    act_aid, act_sim = assigned[1]
+    if ref_aid == act_aid:
+        return None, None, "unmatched"
+
+    # Compute margin over the reverse assignment for these two arms
+    j_ref = aids.index(ref_aid)
+    j_act = aids.index(act_aid)
+    best_pair_score = ref_sim + act_sim
+    swapped_pair_score = float(sim_mat[0, j_act] + sim_mat[1, j_ref])
+    margin = best_pair_score - swapped_pair_score
+
+    # Accept if BOTH labels match cleanly (>= 0.30) with clear orientation margin,
+    # OR on a 2-arm plot if ONE label matches strongly (>= 0.45) and does not also match the other arm.
+    both_ok = (ref_sim >= 0.30 and act_sim >= 0.30 and margin > 0.05)
+    elim_ok = (
+        len(aids) == 2
+        and (
+            (ref_sim >= 0.45 and sim_mat[0, j_act] < 0.25 and margin > 0.15)
+            or (act_sim >= 0.45 and sim_mat[1, j_ref] < 0.25 and margin > 0.15)
+        )
+    )
+    if not (both_ok or elim_ok):
+        status = "ambiguous_generic" if (len(non_generic) < len(aids) or best_pair_score > 0.20) else "unmatched"
+        return None, None, status
+
+    if (
+        oracle_aid_ref is not None
+        and oracle_aid_act is not None
+        and ref_aid == oracle_aid_act
+        and act_aid == oracle_aid_ref
+    ):
+        return ref_aid, act_aid, "swapped_vs_oracle"
+    return ref_aid, act_aid, "text_matched"
+
+
 # ---------------------------------------------------------------------------
 # Risk-Table OCR Accuracy Scoring
 # ---------------------------------------------------------------------------
@@ -337,7 +464,7 @@ def evaluate_risk_table(
     gt_rt: dict[str, Any],
     pred_rt: Optional[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Compare extracted risk table against ground-truth risk table."""
+    """Compare extracted risk table against ground-truth risk table (recall, precision, F1, MAE)."""
     gt_times = [float(t) for t in (gt_rt.get("timepoints") or [])]
     gt_rows = list(gt_rt.get("rows") or [])
     if not gt_times or not gt_rows:
@@ -347,8 +474,13 @@ def evaluate_risk_table(
             "rt_detected": False,
             "rt_row_count_exact": False,
             "rt_timepoint_recall": 0.0,
+            "rt_timepoint_precision": 0.0,
+            "rt_extra_cols": 0,
             "rt_cell_exact_rate": 0.0,
+            "rt_cell_precision": 0.0,
+            "rt_cell_f1": 0.0,
             "rt_cell_mae": None,
+            "rt_cell_median_ae": None,
             "rt_n0_exact_rate": 0.0,
         }
 
@@ -418,12 +550,32 @@ def evaluate_risk_table(
                     if gi_col == 0:
                         n0_exact += 1
 
+    total_pred_cells = sum(
+        1 for pr in pred_rows for v in (pr.get("counts") or []) if v is not None
+    )
+    tp_recall = float(len(tp_map) / len(gt_times))
+    tp_precision = float(len(tp_map) / len(pred_times)) if pred_times else 0.0
+    extra_cols = max(0, len(pred_times) - len(tp_map))
+    cell_recall = float(exact_cells / total_cells) if total_cells else None
+    cell_precision = float(exact_cells / total_pred_cells) if total_pred_cells else 0.0
+    if cell_recall is not None and (cell_recall + cell_precision) > 0.0:
+        cell_f1: Optional[float] = float(2.0 * cell_recall * cell_precision / (cell_recall + cell_precision))
+    elif cell_recall is not None:
+        cell_f1 = 0.0
+    else:
+        cell_f1 = None
+
     return {
         "rt_detected": True,
         "rt_row_count_exact": (n_pr == n_gr),
-        "rt_timepoint_recall": float(len(tp_map) / len(gt_times)),
-        "rt_cell_exact_rate": float(exact_cells / total_cells) if total_cells else None,
+        "rt_timepoint_recall": tp_recall,
+        "rt_timepoint_precision": tp_precision,
+        "rt_extra_cols": extra_cols,
+        "rt_cell_exact_rate": cell_recall,
+        "rt_cell_precision": cell_precision,
+        "rt_cell_f1": cell_f1,
         "rt_cell_mae": float(np.mean(matched_abs_errs)) if matched_abs_errs else None,
+        "rt_cell_median_ae": float(np.median(matched_abs_errs)) if matched_abs_errs else None,
         "rt_n0_exact_rate": float(n0_exact / n0_total) if n0_total else None,
     }
 
@@ -432,13 +584,14 @@ def evaluate_risk_table(
 # Cox HR Computation Helpers (WPD+Guyot, Tier A, Tier B, HITL)
 # ---------------------------------------------------------------------------
 
-def _cox_hr_from_ipd_pair(
+def _cox_hr_from_ipd_pair_checked(
     ipd_ref: pd.DataFrame,
     ipd_act: pd.DataFrame,
     x_max: Optional[float] = None,
-) -> Optional[float]:
+) -> tuple[Optional[float], bool]:
+    """Fit two-arm Cox PH and return ``(hr, separated)``, rejecting 0-event / separated fits."""
     if ipd_ref is None or ipd_act is None or ipd_ref.empty or ipd_act.empty:
-        return None
+        return None, False
     status_col_r = "status" if "status" in ipd_ref.columns else "event"
     status_col_a = "status" if "status" in ipd_act.columns else "event"
     t_r = ipd_ref["time"].to_numpy(dtype=np.float64).copy()
@@ -450,10 +603,28 @@ def _cox_hr_from_ipd_pair(
         t_r = np.minimum(t_r, float(x_max))
         e_a = np.where(t_a > float(x_max) + 1e-6, 0, e_a)
         t_a = np.minimum(t_a, float(x_max))
-    if int(e_r.sum()) + int(e_a.sum()) < 2:
-        return None
-    hr, _lo, _hi, _p = cox_ph_two_arms(t_r, e_r, t_a, e_a)
-    return float(hr) if (np.isfinite(hr) and hr > 0) else None
+    # Require >= 1 event in EACH arm; 0 events in either arm causes complete separation (exp(+-10))
+    if int(e_r.sum()) < 1 or int(e_a.sum()) < 1:
+        return None, True
+    hr, ci_lo, ci_hi, _p = cox_ph_two_arms(t_r, e_r, t_a, e_a)
+    if not np.isfinite(hr) or hr <= 0:
+        return None, True
+    if (
+        abs(math.log(float(hr))) >= _COX_SEPARATION_LOG_HR_LIMIT
+        or not np.isfinite(ci_lo)
+        or not np.isfinite(ci_hi)
+    ):
+        return None, True
+    return float(hr), False
+
+
+def _cox_hr_from_ipd_pair(
+    ipd_ref: pd.DataFrame,
+    ipd_act: pd.DataFrame,
+    x_max: Optional[float] = None,
+) -> Optional[float]:
+    hr, _sep = _cox_hr_from_ipd_pair_checked(ipd_ref, ipd_act, x_max=x_max)
+    return hr
 
 
 def _hr_error_stats(
@@ -542,17 +713,18 @@ def compute_tier_b_hr(
     gt_to_pred_id: dict[str, int],
     comp: dict[str, Any],
     tier_a_ipd_df: Optional[pd.DataFrame],
-) -> Optional[float]:
-    """Compute Tier B HR: reuses Tier A's exact auto-extracted curves + own OCR risk table
-    (if plot has a printed risk table), while supplying paper-reported N/tot_events ONLY when
-    no risk table is printed on the plot (apples-to-apples with WPD+R).
+) -> tuple[Optional[float], bool]:
+    """Compute Tier B HR (+Paper N/Events): reuses Tier A's auto-extracted curves and own OCR risk
+    table when usable, while supplying paper-reported ``N`` and ``tot_events`` whenever no usable
+    OCR risk table is available (either unprinted or failed/missing-N0 OCR) or external ``tot_events``
+    are provided, using ``reconstruct_ipd_constrained`` consistently with Tier A.
     """
     act_lbl = str(comp.get("active_arm", ""))
     ref_lbl = str(comp.get("ref_arm", ""))
     aid_act = gt_to_pred_id.get(act_lbl.lower())
     aid_ref = gt_to_pred_id.get(ref_lbl.lower())
     if aid_act is None or aid_ref is None or aid_act == aid_ref:
-        return None
+        return None, False
 
     has_printed_rt = bool(fig_spec.get("has_printed_risk_table", False))
     x_max = comp.get("x_max_for_hr")
@@ -560,55 +732,85 @@ def compute_tier_b_hr(
     a_act = arms_by_lbl.get(act_lbl.lower(), {})
     a_ref = arms_by_lbl.get(ref_lbl.lower(), {})
 
-    # If plot has a printed risk table AND no external tot_events need to be injected, Tier B == Tier A!
-    if has_printed_rt and a_act.get("tot_events") is None and a_ref.get("tot_events") is None:
-        if tier_a_ipd_df is not None and not tier_a_ipd_df.empty:
-            df_r = tier_a_ipd_df[tier_a_ipd_df["arm_id"] == aid_ref]
-            df_a = tier_a_ipd_df[tier_a_ipd_df["arm_id"] == aid_act]
-            return _cox_hr_from_ipd_pair(df_r, df_a, x_max=x_max)
-        return None
-
-    # Otherwise re-run Guyot on Tier A's auto-extracted curves (using Tier A's OWN detected curve_type
-    # and Tier A's OWN OCR risk table if printed, or paper N + tot_events when no risk table is printed).
     pc_act = pred_curves.get(aid_act)
     pc_ref = pred_curves.get(aid_ref)
     if pc_act is None or pc_ref is None:
-        return None
+        return None, False
+
     pred_ct = str(summary.get("curve_type") or fig_spec.get("curve_type") or "survival")
     pred_rt = summary.get("risk_table")
     arm_match_by_id = {int(m["arm_id"]): m for m in (summary.get("arm_matches") or []) if "arm_id" in m}
 
-    def _recon_pred(aid: int, pc: dict[str, Any], gt_arm: dict[str, Any]) -> pd.DataFrame:
+    def _extract_usable_ocr_rt(
+        aid: int,
+        pc: dict[str, Any],
+        tot_ev: Optional[int],
+    ) -> tuple[Optional[list[float]], Optional[list[int]]]:
+        if not (has_printed_rt and pred_rt and pred_rt.get("timepoints") and pred_rt.get("rows")):
+            return None, None
+        am = arm_match_by_id.get(aid)
+        ridx = am.get("risk_row_idx") if am else None
+        if ridx is None or not (0 <= int(ridx) < len(pred_rt["rows"])):
+            return None, None
+        raw_cnts = pred_rt["rows"][int(ridx)].get("counts") or []
+        pairs = [
+            (float(rt_t), int(c))
+            for rt_t, c in zip(pred_rt["timepoints"], raw_cnts)
+            if c is not None and (x_max is None or float(rt_t) <= float(x_max) + 1e-6)
+        ]
+        if not pairs:
+            return None, None
+        pairs.sort(key=lambda p: p[0])
+        t_arr = np.asarray(pc["time"], dtype=np.float64)
+        t_min = float(np.min(t_arr)) if t_arr.size else 0.0
+        t_max_c = float(np.max(t_arr)) if t_arr.size else 1.0
+        t_span_c = max(t_max_c - t_min, 1.0)
+        # Reject obviously missing-N0 / tail-only OCR risk tables (e.g. first parsed cell at t=30)
+        if pairs[0][1] <= 0 or pairs[0][0] > t_min + 0.15 * t_span_c:
+            return None, None
+        # Reject OCR tables whose starting N0 is strictly below known total events
+        if tot_ev is not None and pairs[0][1] < int(tot_ev):
+            return None, None
+        return [p[0] for p in pairs], [p[1] for p in pairs]
+
+    rt_ref_t, rt_ref_n = _extract_usable_ocr_rt(aid_ref, pc_ref, a_ref.get("tot_events"))
+    rt_act_t, rt_act_n = _extract_usable_ocr_rt(aid_act, pc_act, a_act.get("tot_events"))
+
+    # If BOTH arms have usable OCR risk tables AND no external tot_events need to be injected, Tier B == Tier A!
+    if (
+        rt_ref_t is not None
+        and rt_act_t is not None
+        and a_act.get("tot_events") is None
+        and a_ref.get("tot_events") is None
+    ):
+        if tier_a_ipd_df is not None and not tier_a_ipd_df.empty:
+            df_r = tier_a_ipd_df[tier_a_ipd_df["arm_id"] == aid_ref]
+            df_a = tier_a_ipd_df[tier_a_ipd_df["arm_id"] == aid_act]
+            return _cox_hr_from_ipd_pair_checked(df_r, df_a, x_max=x_max)
+        return None, False
+
+    def _recon_pred(
+        aid: int,
+        pc: dict[str, Any],
+        gt_arm: dict[str, Any],
+        rtimes: Optional[list[float]],
+        nr: Optional[list[int]],
+    ) -> pd.DataFrame:
         t, v = pc["time"], pc["value"]
         if x_max is not None:
             m = t <= float(x_max) + 1e-6
             if int(np.sum(m)) >= 2:
                 t, v = t[m], v[m]
-        rtimes: Optional[list[float]] = None
-        nr: Optional[list[int]] = None
-        if has_printed_rt and pred_rt and pred_rt.get("timepoints") and pred_rt.get("rows"):
-            am = arm_match_by_id.get(aid)
-            ridx = am.get("risk_row_idx") if am else None
-            if ridx is not None and 0 <= int(ridx) < len(pred_rt["rows"]):
-                raw_cnts = pred_rt["rows"][int(ridx)].get("counts") or []
-                pairs = [
-                    (float(rt_t), int(c))
-                    for rt_t, c in zip(pred_rt["timepoints"], raw_cnts)
-                    if c is not None and (x_max is None or float(rt_t) <= float(x_max) + 1e-6)
-                ]
-                if pairs:
-                    rtimes = [p[0] for p in pairs]
-                    nr = [p[1] for p in pairs]
-        # Only inject paper-reported N when NO risk table was printed on the plot!
-        n_fallback = (gt_arm.get("n") or 100) if not has_printed_rt else 100
+        # Inject paper-reported N whenever OCR did not recover a usable risk table
+        n_fallback = int(gt_arm.get("n") or 100)
         tot_ev = gt_arm.get("tot_events")
-        res = reconstruct_ipd_guyot(
+        res = reconstruct_ipd_constrained(
             t,
             v,
             risk_times=rtimes,
             n_risk=nr,
             total_events=tot_ev,
-            n_init_fallback=int(n_fallback),
+            n_init_fallback=n_fallback,
             arm_id=aid,
             arm_label=pc["arm_label"],
             curve_type=pred_ct,
@@ -617,11 +819,11 @@ def compute_tier_b_hr(
         return res.ipd
 
     try:
-        ipd_r = _recon_pred(aid_ref, pc_ref, a_ref)
-        ipd_a = _recon_pred(aid_act, pc_act, a_act)
-        return _cox_hr_from_ipd_pair(ipd_r, ipd_a, x_max=x_max)
+        ipd_r = _recon_pred(aid_ref, pc_ref, a_ref, rt_ref_t, rt_ref_n)
+        ipd_a = _recon_pred(aid_act, pc_act, a_act, rt_act_t, rt_act_n)
+        return _cox_hr_from_ipd_pair_checked(ipd_r, ipd_a, x_max=x_max)
     except Exception:
-        return None
+        return None, False
 
 
 def _get_spec_comparisons(fig_spec: dict[str, Any]) -> list[dict[str, Any]]:
@@ -718,6 +920,8 @@ def evaluate_figure_detailed(
         gt_n_ref_curves=gt_n_ref,
         pred_n_arms=pred_n_arms,
         arm_count_exact=(pred_n_arms == gt_n_arms),
+        n_missed_gt_arms=max(0, gt_n_arms - pred_n_arms),
+        n_extra_pred_arms=max(0, pred_n_arms - gt_n_arms),
         x_residual_px=float(cal["x_residual_px"]) if "x_residual_px" in cal else None,
         y_residual_px=float(cal["y_residual_px"]) if "y_residual_px" in cal else None,
         needs_review=bool(summary.get("needs_review", False)),
@@ -745,7 +949,10 @@ def evaluate_figure_detailed(
         lm_errs: list[float] = []
         med_errs: list[float] = []
         c_maes: list[float] = []
+        c_full_maes: list[float] = []
+        c_nmaes: list[float] = []
         c_maxs: list[float] = []
+        c_full_maxs: list[float] = []
         c_rmst_abs: list[float] = []
         c_rmst_rel: list[float] = []
         c_covs: list[float] = []
@@ -760,8 +967,14 @@ def evaluate_figure_detailed(
                 cm = compute_curve_agreement(rc[0], rc[1], pc["time"], pc["value"], curve_type=gt_ct)
                 if np.isfinite(cm["mae"]):
                     c_maes.append(cm["mae"])
+                if np.isfinite(cm["full_span_mae"]):
+                    c_full_maes.append(cm["full_span_mae"])
+                if np.isfinite(cm["nmae"]):
+                    c_nmaes.append(cm["nmae"])
                 if np.isfinite(cm["max_err"]):
                     c_maxs.append(cm["max_err"])
+                if np.isfinite(cm["full_span_max_err"]):
+                    c_full_maxs.append(cm["full_span_max_err"])
                 if np.isfinite(cm["rmst_abs_diff"]):
                     c_rmst_abs.append(cm["rmst_abs_diff"])
                 if np.isfinite(cm["rmst_rel_pct"]):
@@ -780,14 +993,21 @@ def evaluate_figure_detailed(
 
         if c_maes:
             m.curve_mae = float(np.mean(c_maes))
+        if c_full_maes:
+            m.curve_full_span_mae = float(np.mean(c_full_maes))
+        if c_nmaes:
+            m.curve_nmae = float(np.mean(c_nmaes))
         if c_maxs:
             m.curve_max_err = float(np.max(c_maxs))
+        if c_full_maxs:
+            m.curve_full_span_max_err = float(np.max(c_full_maxs))
         if c_rmst_abs:
             m.curve_rmst_abs_diff = float(np.mean(c_rmst_abs))
         if c_rmst_rel:
             m.curve_rmst_rel_pct = float(np.mean(c_rmst_rel))
         if c_covs:
             m.x_span_coverage = float(np.mean(c_covs))
+            m.min_arm_x_span_coverage = float(np.min(c_covs))
         if lm_errs:
             m.direct_landmark_mae = float(np.mean(lm_errs))
         if med_errs:
@@ -845,13 +1065,47 @@ def evaluate_figure_detailed(
         m.rt_detected = rt_res.get("rt_detected")
         m.rt_row_count_exact = rt_res.get("rt_row_count_exact")
         m.rt_timepoint_recall = rt_res.get("rt_timepoint_recall")
+        m.rt_timepoint_precision = rt_res.get("rt_timepoint_precision")
+        m.rt_extra_cols = rt_res.get("rt_extra_cols")
         m.rt_cell_exact_rate = rt_res.get("rt_cell_exact_rate")
+        m.rt_cell_precision = rt_res.get("rt_cell_precision")
+        m.rt_cell_f1 = rt_res.get("rt_cell_f1")
         m.rt_cell_mae = rt_res.get("rt_cell_mae")
+        m.rt_cell_median_ae = rt_res.get("rt_cell_median_ae")
         m.rt_n0_exact_rate = rt_res.get("rt_n0_exact_rate")
 
-    # 4. Published vs WPD+Guyot vs KMDigitize Tier A & Tier B Hazard Ratios
+    # 4. Published vs WPD+Guyot vs KMDigitize Tier A (Strict & Oracle-Oriented) & Tier B Hazard Ratios
     comp_records: list[ComparisonEvalRecord] = []
     pw_list: list[dict[str, Any]] = list(summary.get("pairwise_comparisons") or [])
+
+    # Build predicted arm-label map from IPD (or direct summaries fallback) for strict text-only matching
+    pred_ipd_labels: dict[int, str] = {}
+    if ipd_df is not None and not ipd_df.empty and "arm_id" in ipd_df.columns:
+        if "arm_label" in ipd_df.columns:
+            pred_ipd_labels = {
+                int(aid): str(lbl)
+                for aid, lbl in ipd_df.groupby("arm_id")["arm_label"].first().to_dict().items()
+            }
+        else:
+            pred_ipd_labels = {int(aid): f"Arm {int(aid) + 1}" for aid in ipd_df["arm_id"].unique()}
+    elif ipd_preds:
+        pred_ipd_labels = {int(ip.get("arm_id", idx)): str(ip.get("arm_label", "")) for idx, ip in enumerate(ipd_preds)}
+    elif direct_preds:
+        pred_ipd_labels = {int(dp.get("arm_id", idx)): str(dp.get("arm_label", "")) for idx, dp in enumerate(direct_preds)}
+
+    def _valid_pw_entry_hr(entry: dict[str, Any]) -> Optional[float]:
+        if entry.get("cox_converged", True) is False or entry.get("cox_separated", False) is True:
+            return None
+        hr_val = float(entry.get("hazard_ratio", float("nan")))
+        if not np.isfinite(hr_val) or hr_val <= 0 or abs(math.log(hr_val)) >= _COX_SEPARATION_LOG_HR_LIMIT:
+            return None
+        ci_lo = entry.get("hr_ci_lower")
+        ci_hi = entry.get("hr_ci_upper")
+        if ci_lo is not None and (not np.isfinite(float(ci_lo)) or float(ci_lo) <= 0):
+            return None
+        if ci_hi is not None and not np.isfinite(float(ci_hi)):
+            return None
+        return hr_val
 
     for comp in _get_spec_comparisons(fig_spec):
         pub_eff = float(comp["published_effect"])
@@ -864,15 +1118,19 @@ def evaluate_figure_detailed(
         # 4a. WPD+Guyot baseline HR
         wpd_hr = compute_wpd_baseline_hr(fig_spec, ref_curves, comp) if ref_curves else None
 
-        # 4b. Tier A (pure auto / saved_pred) HR
+        # 4b-1. Tier A Oracle-Oriented HR (uses WPD-curve matched arm IDs to isolate curve+IPD fidelity)
         tier_a_hr: Optional[float] = None
+        tier_a_sep = False
+        attempted_ipd_pair = False
         aid_act = gt_to_pred_id.get(act_lbl.lower()) if act_lbl else None
         aid_ref = gt_to_pred_id.get(ref_lbl.lower()) if ref_lbl else None
         if ipd_df is not None and not ipd_df.empty:
             if aid_act is not None and aid_ref is not None and aid_act != aid_ref:
                 df_r = ipd_df[ipd_df["arm_id"] == aid_ref]
                 df_a = ipd_df[ipd_df["arm_id"] == aid_act]
-                tier_a_hr = _cox_hr_from_ipd_pair(df_r, df_a, x_max=x_max_hr)
+                if not df_r.empty and not df_a.empty:
+                    attempted_ipd_pair = True
+                    tier_a_hr, tier_a_sep = _cox_hr_from_ipd_pair_checked(df_r, df_a, x_max=x_max_hr)
             elif ref_lbl:
                 arm_labels_in_ipd = ipd_df.groupby("arm_id")["arm_label"].first().to_dict()
                 best_ref_id = max(
@@ -881,30 +1139,74 @@ def evaluate_figure_detailed(
                 )
                 if _text_similarity(ref_lbl, str(arm_labels_in_ipd[best_ref_id])) >= 0.40:
                     _, comps_s = compute_study_summary(ipd_df, ref_arm_id=int(best_ref_id))
-                    if comps_s and comps_s[0].cox_converged and np.isfinite(comps_s[0].hazard_ratio):
-                        tier_a_hr = float(comps_s[0].hazard_ratio)
+                    if comps_s:
+                        attempted_ipd_pair = True
+                        c_s = comps_s[0]
+                        if (
+                            c_s.cox_converged
+                            and np.isfinite(c_s.hazard_ratio)
+                            and c_s.hazard_ratio > 0
+                            and abs(math.log(float(c_s.hazard_ratio))) < _COX_SEPARATION_LOG_HR_LIMIT
+                            and np.isfinite(c_s.hr_ci_lower)
+                            and np.isfinite(c_s.hr_ci_upper)
+                        ):
+                            tier_a_hr = float(c_s.hazard_ratio)
+                        else:
+                            tier_a_sep = True
 
-        if tier_a_hr is None and pw_list:
+        # Only fall back to pre-computed pw_list[0] when IPD pair was not directly evaluated,
+        # and strictly reject non-converged / separated entries (prevents bogus HR == 1.0000!)
+        if tier_a_hr is None and not attempted_ipd_pair and pw_list:
             c0 = pw_list[0]
-            hr_raw = float(c0.get("hazard_ratio", float("nan")))
-            if np.isfinite(hr_raw) and hr_raw > 0:
+            hr_raw = _valid_pw_entry_hr(c0)
+            if hr_raw is not None:
                 if ref_lbl:
                     sim_ref = _text_similarity(ref_lbl, str(c0.get("ref_arm_label", "")))
                     sim_comp = _text_similarity(ref_lbl, str(c0.get("comp_arm_label", "")))
                     tier_a_hr = (1.0 / hr_raw) if (sim_comp > sim_ref + 0.15) else hr_raw
                 else:
                     tier_a_hr = hr_raw
+            else:
+                tier_a_sep = True
 
-        # 4c. Tier B (auto curve + unprinted paper N/tot_events) HR
-        tier_b_hr = (
-            compute_tier_b_hr(fig_spec, summary, pred_curves, gt_to_pred_id, comp, ipd_df)
-            if pred_curves
-            else tier_a_hr
+        # 4b-2. Tier A Strict HR (100% zero-touch text-only orientation — zero WPD ground-truth leakage!)
+        tier_a_strict_hr: Optional[float] = None
+        s_ref_aid, s_act_aid, label_status = _orient_pair_text_only(
+            act_lbl=act_lbl,
+            ref_lbl=ref_lbl,
+            pred_arm_labels=pred_ipd_labels,
+            oracle_aid_act=aid_act,
+            oracle_aid_ref=aid_ref,
         )
-        if tier_b_hr is None:
-            tier_b_hr = tier_a_hr
+        if s_ref_aid is not None and s_act_aid is not None:
+            if ipd_df is not None and not ipd_df.empty:
+                df_rs = ipd_df[ipd_df["arm_id"] == s_ref_aid]
+                df_as = ipd_df[ipd_df["arm_id"] == s_act_aid]
+                if not df_rs.empty and not df_as.empty:
+                    tier_a_strict_hr, _ = _cox_hr_from_ipd_pair_checked(df_rs, df_as, x_max=x_max_hr)
+            elif pw_list:
+                c0 = pw_list[0]
+                hr_raw = _valid_pw_entry_hr(c0)
+                if hr_raw is not None:
+                    pw_ref = c0.get("ref_arm_id")
+                    pw_comp = c0.get("comp_arm_id")
+                    if pw_ref == s_ref_aid and pw_comp == s_act_aid:
+                        tier_a_strict_hr = hr_raw
+                    elif pw_ref == s_act_aid and pw_comp == s_ref_aid:
+                        tier_a_strict_hr = 1.0 / hr_raw
+
+        # 4c. Tier B (+Paper N/Events fallback when OCR risk table is unavailable, constrained IPD)
+        tier_b_hr: Optional[float] = None
+        tier_b_sep = False
+        if pred_curves:
+            tier_b_hr, tier_b_sep = compute_tier_b_hr(
+                fig_spec, summary, pred_curves, gt_to_pred_id, comp, ipd_df
+            )
+        else:
+            tier_b_hr, tier_b_sep = tier_a_hr, tier_a_sep
 
         w_lerr, w_rerr, w_ci = _hr_error_stats(wpd_hr, pub_eff, pub_ci)
+        as_lerr, as_rerr, as_ci = _hr_error_stats(tier_a_strict_hr, pub_eff, pub_ci)
         a_lerr, a_rerr, a_ci = _hr_error_stats(tier_a_hr, pub_eff, pub_ci)
         b_lerr, b_rerr, b_ci = _hr_error_stats(tier_b_hr, pub_eff, pub_ci)
 
@@ -924,14 +1226,21 @@ def evaluate_figure_detailed(
                 wpd_log_abs_err=w_lerr,
                 wpd_rel_err_pct=w_rerr,
                 wpd_in_pub_ci=w_ci,
+                auto_tier_a_strict_hr=tier_a_strict_hr,
+                auto_tier_a_strict_log_abs_err=as_lerr,
+                auto_tier_a_strict_rel_err_pct=as_rerr,
+                auto_tier_a_strict_in_pub_ci=as_ci,
+                auto_tier_a_label_status=label_status,
                 auto_tier_a_hr=tier_a_hr,
                 auto_tier_a_log_abs_err=a_lerr,
                 auto_tier_a_rel_err_pct=a_rerr,
                 auto_tier_a_in_pub_ci=a_ci,
+                auto_tier_a_separated=tier_a_sep,
                 auto_tier_b_hr=tier_b_hr,
                 auto_tier_b_log_abs_err=b_lerr,
                 auto_tier_b_rel_err_pct=b_rerr,
                 auto_tier_b_in_pub_ci=b_ci,
+                auto_tier_b_separated=tier_b_sep,
             )
         )
 
@@ -940,6 +1249,7 @@ def evaluate_figure_detailed(
         m.effect_type = c0.effect_type
         m.gt_hr = c0.published_effect
         m.wpd_hr = c0.wpd_hr
+        m.pred_hr_strict = c0.auto_tier_a_strict_hr
         m.pred_hr = c0.auto_tier_a_hr
         m.log_hr_abs_err = c0.auto_tier_a_log_abs_err
         m.hr_rel_err_pct = c0.auto_tier_a_rel_err_pct
@@ -972,20 +1282,29 @@ def _rate_bool(vals: list[Optional[bool]]) -> Optional[float]:
 def _aggregate_figure_slice(rows: list[FigureEvalMetrics]) -> dict[str, Any]:
     n_tot = len(rows)
     n_ok = sum(1 for r in rows if r.error is None)
+    exact_arm_rows = [r for r in rows if r.arm_count_exact]
     return {
         "n_figures": n_tot,
         "n_succeeded": n_ok,
-        "arm_count_exact_rate": (sum(1 for r in rows if r.arm_count_exact) / n_tot) if n_tot else 0.0,
+        "arm_count_exact_rate": (len(exact_arm_rows) / n_tot) if n_tot else 0.0,
         "curve_type_exact_rate": _rate_bool([r.curve_type_exact for r in rows]),
         "needs_review_rate": (sum(1 for r in rows if r.needs_review) / n_tot) if n_tot else 0.0,
         "mean_x_residual_px": _mean_opt([r.x_residual_px for r in rows]),
         "mean_y_residual_px": _mean_opt([r.y_residual_px for r in rows]),
         "mean_curve_mae": _mean_opt([r.curve_mae for r in rows]),
         "median_curve_mae": _median_opt([r.curve_mae for r in rows]),
+        "mean_curve_full_span_mae": _mean_opt([r.curve_full_span_mae for r in rows]),
+        "median_curve_full_span_mae": _median_opt([r.curve_full_span_mae for r in rows]),
+        "median_curve_full_span_mae_exact_arms": _median_opt([r.curve_full_span_mae for r in exact_arm_rows]),
+        "mean_curve_nmae": _mean_opt([r.curve_nmae for r in rows]),
+        "median_curve_nmae": _median_opt([r.curve_nmae for r in rows]),
         "mean_curve_max_err": _mean_opt([r.curve_max_err for r in rows]),
         "median_curve_max_err": _median_opt([r.curve_max_err for r in rows]),
+        "mean_curve_full_span_max_err": _mean_opt([r.curve_full_span_max_err for r in rows]),
+        "median_curve_full_span_max_err": _median_opt([r.curve_full_span_max_err for r in rows]),
         "mean_curve_rmst_rel_pct": _mean_opt([r.curve_rmst_rel_pct for r in rows]),
         "mean_x_span_coverage": _mean_opt([r.x_span_coverage for r in rows]),
+        "mean_min_arm_x_span_coverage": _mean_opt([r.min_arm_x_span_coverage for r in rows]),
         "mean_direct_landmark_mae": _mean_opt([r.direct_landmark_mae for r in rows]),
         "median_direct_landmark_mae": _median_opt([r.direct_landmark_mae for r in rows]),
         "mean_ipd_landmark_mae": _mean_opt([r.ipd_landmark_mae for r in rows]),
@@ -997,8 +1316,12 @@ def _aggregate_figure_slice(rows: list[FigureEvalMetrics]) -> dict[str, Any]:
         "rt_detected_rate": _rate_bool([r.rt_detected for r in rows]),
         "rt_row_count_exact_rate": _rate_bool([r.rt_row_count_exact for r in rows]),
         "mean_rt_timepoint_recall": _mean_opt([r.rt_timepoint_recall for r in rows]),
+        "mean_rt_timepoint_precision": _mean_opt([r.rt_timepoint_precision for r in rows]),
         "mean_rt_cell_exact_rate": _mean_opt([r.rt_cell_exact_rate for r in rows]),
+        "mean_rt_cell_precision": _mean_opt([r.rt_cell_precision for r in rows]),
+        "mean_rt_cell_f1": _mean_opt([r.rt_cell_f1 for r in rows]),
         "mean_rt_cell_mae": _mean_opt([r.rt_cell_mae for r in rows]),
+        "median_rt_cell_mae": _median_opt([r.rt_cell_mae for r in rows]),
         "mean_rt_n0_exact_rate": _mean_opt([r.rt_n0_exact_rate for r in rows]),
         # Primary HR summaries (backward-compatible keys)
         "mean_log_hr_abs_err": _mean_opt([r.log_hr_abs_err for r in rows]),
@@ -1016,7 +1339,9 @@ def _aggregate_hr_method(
     lerr_attr: str,
     rerr_attr: str,
     ci_attr: str,
+    sep_attr: Optional[str] = None,
 ) -> dict[str, Any]:
+    n_tot = len(comps)
     valid = [c for c in comps if getattr(c, hr_attr) is not None and np.isfinite(getattr(c, hr_attr))]
     lerrs = [float(getattr(c, lerr_attr)) for c in valid if getattr(c, lerr_attr) is not None]
     rerrs = [float(getattr(c, rerr_attr)) for c in valid if getattr(c, rerr_attr) is not None]
@@ -1026,18 +1351,69 @@ def _aggregate_hr_method(
         for c in valid
         if c.published_effect != 1.0
     ]
+    n_tot_ci = sum(1 for c in comps if c.published_ci_lo is not None and c.published_ci_hi is not None)
+    n_tot_dir = sum(1 for c in comps if c.published_effect != 1.0 and np.isfinite(c.published_effect))
+    n_sep = sum(1 for c in comps if sep_attr and bool(getattr(c, sep_attr, False)))
+    n_w10 = sum(1 for e in rerrs if e <= 10.0)
+    n_w20 = sum(1 for e in rerrs if e <= 20.0)
+    n_in_ci = sum(1 for x in cis if x)
+    n_dir = sum(1 for x in dir_hits if x)
     return {
-        "n_total": len(comps),
+        "n_total": n_tot,
         "n_evaluated": len(valid),
+        "n_missing_or_failed": n_tot - len(valid),
+        "n_separated": n_sep,
         "median_log_abs_err": float(np.median(lerrs)) if lerrs else None,
         "mean_log_abs_err": float(np.mean(lerrs)) if lerrs else None,
         "median_rel_err_pct": float(np.median(rerrs)) if rerrs else None,
         "mean_rel_err_pct": float(np.mean(rerrs)) if rerrs else None,
-        "within_10pct_rate": (sum(1 for e in rerrs if e <= 10.0) / len(rerrs)) if rerrs else None,
-        "within_20pct_rate": (sum(1 for e in rerrs if e <= 20.0) / len(rerrs)) if rerrs else None,
-        "in_pub_ci_rate": (sum(1 for x in cis if x) / len(cis)) if cis else None,
-        "direction_concordance": (sum(1 for x in dir_hits if x) / len(dir_hits)) if dir_hits else None,
+        # Evaluated-only rates (backward-compatible)
+        "within_10pct_rate": (n_w10 / len(rerrs)) if rerrs else None,
+        "within_20pct_rate": (n_w20 / len(rerrs)) if rerrs else None,
+        "in_pub_ci_rate": (n_in_ci / len(cis)) if cis else None,
+        "direction_concordance": (n_dir / len(dir_hits)) if dir_hits else None,
+        # Intent-to-Evaluate (ITT) rates over all n_total published comparisons
+        "itt_within_10pct_rate": (n_w10 / n_tot) if n_tot else None,
+        "itt_within_20pct_rate": (n_w20 / n_tot) if n_tot else None,
+        "itt_in_pub_ci_rate": (n_in_ci / n_tot_ci) if n_tot_ci else None,
+        "itt_direction_concordance": (n_dir / n_tot_dir) if n_tot_dir else None,
     }
+
+
+def _aggregate_hr_block(subset: list[ComparisonEvalRecord]) -> dict[str, Any]:
+    block = {
+        "wpd_guyot": _aggregate_hr_method(
+            subset, "wpd_hr", "wpd_log_abs_err", "wpd_rel_err_pct", "wpd_in_pub_ci"
+        ),
+        "auto_tier_a_strict": _aggregate_hr_method(
+            subset,
+            "auto_tier_a_strict_hr",
+            "auto_tier_a_strict_log_abs_err",
+            "auto_tier_a_strict_rel_err_pct",
+            "auto_tier_a_strict_in_pub_ci",
+        ),
+        "auto_tier_a": _aggregate_hr_method(
+            subset,
+            "auto_tier_a_hr",
+            "auto_tier_a_log_abs_err",
+            "auto_tier_a_rel_err_pct",
+            "auto_tier_a_in_pub_ci",
+            sep_attr="auto_tier_a_separated",
+        ),
+        "auto_tier_b": _aggregate_hr_method(
+            subset,
+            "auto_tier_b_hr",
+            "auto_tier_b_log_abs_err",
+            "auto_tier_b_rel_err_pct",
+            "auto_tier_b_in_pub_ci",
+            sep_attr="auto_tier_b_separated",
+        ),
+    }
+    if any(c.hitl_hr is not None for c in subset):
+        block["hitl"] = _aggregate_hr_method(
+            subset, "hitl_hr", "hitl_log_abs_err", "hitl_rel_err_pct", "hitl_in_pub_ci"
+        )
+    return block
 
 
 def aggregate_benchmark_metrics(
@@ -1062,22 +1438,12 @@ def aggregate_benchmark_metrics(
     if comparisons:
         hr_only = [c for c in comparisons if c.effect_type.upper() == "HR"]
         for key, subset in [("hr_only", hr_only), ("all_effects", comparisons)]:
-            block = {
-                "wpd_guyot": _aggregate_hr_method(
-                    subset, "wpd_hr", "wpd_log_abs_err", "wpd_rel_err_pct", "wpd_in_pub_ci"
-                ),
-                "auto_tier_a": _aggregate_hr_method(
-                    subset, "auto_tier_a_hr", "auto_tier_a_log_abs_err", "auto_tier_a_rel_err_pct", "auto_tier_a_in_pub_ci"
-                ),
-                "auto_tier_b": _aggregate_hr_method(
-                    subset, "auto_tier_b_hr", "auto_tier_b_log_abs_err", "auto_tier_b_rel_err_pct", "auto_tier_b_in_pub_ci"
-                ),
+            agg[f"hr_comparison_{key}"] = _aggregate_hr_block(subset)
+        hr_domains = sorted({c.domain for c in hr_only if c.domain and c.domain != "unknown"})
+        if hr_domains:
+            agg["hr_comparison_hr_only_by_domain"] = {
+                d: _aggregate_hr_block([c for c in hr_only if c.domain == d]) for d in hr_domains
             }
-            if any(c.hitl_hr is not None for c in subset):
-                block["hitl"] = _aggregate_hr_method(
-                    subset, "hitl_hr", "hitl_log_abs_err", "hitl_rel_err_pct", "hitl_in_pub_ci"
-                )
-            agg[f"hr_comparison_{key}"] = block
 
     return agg
 
@@ -1087,7 +1453,7 @@ def render_benchmark_markdown(
     agg: dict[str, Any],
     comparisons: Optional[list[ComparisonEvalRecord]] = None,
 ) -> str:
-    """Format overall, domain-stratified, 3/4-way HR, and per-figure results as clean Markdown."""
+    """Format overall, domain-stratified, 3/4-way HR (Eval & ITT), and per-figure results as clean Markdown."""
     def _fmt(v: Optional[float], spec: str = ".4f", suffix: str = "") -> str:
         return "—" if v is None or not np.isfinite(v) else f"{v:{spec}}{suffix}"
 
@@ -1105,13 +1471,17 @@ def render_benchmark_markdown(
         f"| Exact arm-count match rate | {_pct(agg['arm_count_exact_rate'])} |",
         f"| Auto curve-type (`survival`/`cuminc`) accuracy | {_pct(agg.get('curve_type_exact_rate'))} |",
         f"| Auto `needs_review` flag rate | {_pct(agg['needs_review_rate'])} |",
-        f"| Full-curve `S(t)`/`F(t)` MAE vs. WPD (median / mean) | {_fmt(agg.get('median_curve_mae'))} / {_fmt(agg.get('mean_curve_mae'))} |",
-        f"| Full-curve max abs error (median / mean) | {_fmt(agg.get('median_curve_max_err'))} / {_fmt(agg.get('mean_curve_max_err'))} |",
+        f"| Full-span curve `S(t)`/`F(t)` MAE vs. WPD (median / mean) | {_fmt(agg.get('median_curve_full_span_mae'))} / {_fmt(agg.get('mean_curve_full_span_mae'))} |",
+        f"| Full-span curve MAE on exact-arm figures (median) | {_fmt(agg.get('median_curve_full_span_mae_exact_arms'))} |",
+        f"| Scale-normalized curve `nMAE` (median / mean) | {_pct(agg.get('median_curve_nmae'))} / {_pct(agg.get('mean_curve_nmae'))} |",
+        f"| Overlap-only curve MAE vs. WPD (median / mean) | {_fmt(agg.get('median_curve_mae'))} / {_fmt(agg.get('mean_curve_mae'))} |",
+        f"| Full-span max abs error (median / mean) | {_fmt(agg.get('median_curve_full_span_max_err'))} / {_fmt(agg.get('mean_curve_full_span_max_err'))} |",
         f"| Full-curve RMST relative diff (mean) | {_fmt(agg.get('mean_curve_rmst_rel_pct'), '.2f', '%')} |",
-        f"| X-axis span coverage (mean) | {_pct(agg.get('mean_x_span_coverage'))} |",
+        f"| X-axis span coverage (mean / min-arm mean) | {_pct(agg.get('mean_x_span_coverage'))} / {_pct(agg.get('mean_min_arm_x_span_coverage'))} |",
         f"| Calibration residual X / Y (mean) | {_fmt(agg['mean_x_residual_px'], '.2f', ' px')} / {_fmt(agg['mean_y_residual_px'], '.2f', ' px')} |",
-        f"| Risk-table detected / cell exact-match (n={agg.get('n_with_rt_gt', 0)}) | {_pct(agg.get('rt_detected_rate'))} / {_pct(agg.get('mean_rt_cell_exact_rate'))} |",
-        f"| Risk-table starting `N` exact / cell MAE | {_pct(agg.get('mean_rt_n0_exact_rate'))} / {_fmt(agg.get('mean_rt_cell_mae'), '.2f')} |",
+        f"| Risk-table detected / cell Recall / Precision / F1 (n={agg.get('n_with_rt_gt', 0)}) | {_pct(agg.get('rt_detected_rate'))} / {_pct(agg.get('mean_rt_cell_exact_rate'))} / {_pct(agg.get('mean_rt_cell_precision'))} / {_pct(agg.get('mean_rt_cell_f1'))} |",
+        f"| Risk-table timepoint Recall / Precision | {_pct(agg.get('mean_rt_timepoint_recall'))} / {_pct(agg.get('mean_rt_timepoint_precision'))} |",
+        f"| Risk-table starting `N` exact / cell MAE (med / mean) | {_pct(agg.get('mean_rt_n0_exact_rate'))} / {_fmt(agg.get('median_rt_cell_mae'), '.2f')} / {_fmt(agg.get('mean_rt_cell_mae'), '.2f')} |",
         f"| Mean Direct / IPD Median AE | {_fmt(agg['mean_direct_median_ae'], '.2f')} / {_fmt(agg['mean_ipd_median_ae'], '.2f')} |",
         f"| Mean runtime per figure | {_fmt(agg['mean_elapsed_s'], '.2f', ' s')} |",
         "",
@@ -1123,19 +1493,27 @@ def render_benchmark_markdown(
         lines += [
             "## Breakdown by Clinical Domain",
             "",
-            "| Domain | N (OK) | Arm Exact | CurveType Exact | Curve MAE (Med / Mean) | Max Err (Med) | RT Cell Exact | Needs Review |",
-            "| :--- | :---: | ---: | ---: | :---: | ---: | ---: | ---: |",
+            "| Domain | N (OK) | Arm Exact | CurveType Exact | Full-Span MAE (Med / Mean) | `nMAE` (Med) | Min-Arm X-Cov | RT Cell F1 (Rec / Prec) | Needs Review |",
+            "| :--- | :---: | ---: | ---: | :---: | ---: | ---: | :---: | ---: |",
         ]
         for dom, d in by_dom.items():
             lines.append(
                 f"| `{dom}` | {d['n_succeeded']}/{d['n_figures']} | {_pct(d['arm_count_exact_rate'])} | "
-                f"{_pct(d.get('curve_type_exact_rate'))} | {_fmt(d.get('median_curve_mae'))} / {_fmt(d.get('mean_curve_mae'))} | "
-                f"{_fmt(d.get('median_curve_max_err'))} | {_pct(d.get('mean_rt_cell_exact_rate'))} | "
+                f"{_pct(d.get('curve_type_exact_rate'))} | {_fmt(d.get('median_curve_full_span_mae'))} / {_fmt(d.get('mean_curve_full_span_mae'))} | "
+                f"{_pct(d.get('median_curve_nmae'))} | {_pct(d.get('mean_min_arm_x_span_coverage'))} | "
+                f"{_pct(d.get('mean_rt_cell_f1'))} ({_pct(d.get('mean_rt_cell_exact_rate'))}/{_pct(d.get('mean_rt_cell_precision'))}) | "
                 f"{_pct(d['needs_review_rate'])} |"
             )
         lines.append("")
 
-    # 3-Way / 4-Way HR Comparison Table (HR-only headline + All Effects)
+    # 3-Way / 4-Way HR Comparison Table (HR-only headline + All Effects), showing BOTH Eval & ITT rates
+    method_names = [
+        ("wpd_guyot", "Human WPD + Guyot (Baseline)"),
+        ("auto_tier_a_strict", "KMDigitize Auto — Tier A Strict (Zero-Touch Text)"),
+        ("auto_tier_a", "KMDigitize Auto — Tier A (Oracle-Oriented)"),
+        ("auto_tier_b", "KMDigitize Auto — Tier B (+Paper N/Events)"),
+        ("hitl", "KMDigitize HITL"),
+    ]
     for label, key in [
         ("Hazard Ratio Comparison — Published HR Only (Headline)", "hr_comparison_hr_only"),
         ("Effect Comparison — All Published Effects (HR + RR)", "hr_comparison_all_effects"),
@@ -1146,14 +1524,8 @@ def render_benchmark_markdown(
         lines += [
             f"## {label}",
             "",
-            "| Method | Evaluated | Median `|log HR err|` | Mean `|log HR err|` | Median Rel Err | Within ±10% | Within ±20% | In Pub 95% CI | Dir. Match |",
-            "| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-        ]
-        method_names = [
-            ("wpd_guyot", "Human WPD + Guyot (Baseline)"),
-            ("auto_tier_a", "KMDigitize Auto — Tier A (Zero-Touch)"),
-            ("auto_tier_b", "KMDigitize Auto — Tier B (+Unprinted N/Events)"),
-            ("hitl", "KMDigitize HITL"),
+            "| Method | Evaluated | Median `|log HR err|` | Mean `|log HR err|` | Median Rel Err | Within ±10% (Eval / **ITT**) | Within ±20% (Eval / **ITT**) | In Pub 95% CI (Eval / **ITT**) | Dir. Match (Eval) |",
+            "| :--- | :---: | ---: | ---: | ---: | :---: | :---: | :---: | ---: |",
         ]
         for mkey, mlabel in method_names:
             if mkey not in blk:
@@ -1162,10 +1534,35 @@ def render_benchmark_markdown(
             lines.append(
                 f"| {mlabel} | {s['n_evaluated']}/{s['n_total']} | "
                 f"{_fmt(s['median_log_abs_err'])} | {_fmt(s['mean_log_abs_err'])} | "
-                f"{_fmt(s['median_rel_err_pct'], '.1f', '%')} | {_pct(s['within_10pct_rate'])} | "
-                f"{_pct(s['within_20pct_rate'])} | {_pct(s['in_pub_ci_rate'])} | "
+                f"{_fmt(s['median_rel_err_pct'], '.1f', '%')} | "
+                f"{_pct(s['within_10pct_rate'])} / **{_pct(s.get('itt_within_10pct_rate'))}** | "
+                f"{_pct(s['within_20pct_rate'])} / **{_pct(s.get('itt_within_20pct_rate'))}** | "
+                f"{_pct(s['in_pub_ci_rate'])} / **{_pct(s.get('itt_in_pub_ci_rate'))}** | "
                 f"{_pct(s['direction_concordance'])} |"
             )
+        lines.append("")
+
+    # Domain-stratified HR table (HR-only)
+    hr_by_dom = agg.get("hr_comparison_hr_only_by_domain") or {}
+    if hr_by_dom:
+        lines += [
+            "## Domain-Stratified Hazard Ratio Comparison (Published HR Only)",
+            "",
+            "| Domain | Method | Evaluated | Median `|log HR err|` | Within ±10% (Eval / **ITT**) | Within ±20% (Eval / **ITT**) | In Pub 95% CI (Eval / **ITT**) |",
+            "| :--- | :--- | :---: | ---: | :---: | :---: | :---: |",
+        ]
+        for dom, blk in hr_by_dom.items():
+            for mkey, mlabel in method_names:
+                if mkey not in blk:
+                    continue
+                s = blk[mkey]
+                lines.append(
+                    f"| `{dom}` | {mlabel} | {s['n_evaluated']}/{s['n_total']} | "
+                    f"{_fmt(s['median_log_abs_err'])} | "
+                    f"{_pct(s['within_10pct_rate'])} / **{_pct(s.get('itt_within_10pct_rate'))}** | "
+                    f"{_pct(s['within_20pct_rate'])} / **{_pct(s.get('itt_within_20pct_rate'))}** | "
+                    f"{_pct(s['in_pub_ci_rate'])} / **{_pct(s.get('itt_in_pub_ci_rate'))}** |"
+                )
         lines.append("")
 
     # Per-figure table
@@ -1174,21 +1571,21 @@ def render_benchmark_markdown(
         lines += [
             "## Per-Figure Breakdown",
             "",
-            "| Figure | Domain | Arms (P/G) | Type | Curve MAE | Max Err | RT Exact | HR (Pub / WPD / AutoA / AutoB) | Review? | Time | QC |",
-            "| :--- | :--- | :---: | :---: | ---: | ---: | ---: | :---: | :---: | ---: | :---: |",
+            "| Figure | Domain | Arms (P/G) | Type | Full MAE (`nMAE`) | Min X-Cov | RT F1 | HR (Pub / WPD / A-Strict / A-Orac / B) | Review? | Time | QC |",
+            "| :--- | :--- | :---: | :---: | :---: | ---: | ---: | :---: | :---: | ---: | :---: |",
         ]
     else:
         lines += [
             "## Per-Figure Breakdown",
             "",
-            "| Figure | Domain | Arms (P/G) | Type | Curve MAE | Max Err | RT Exact | HR (Pub / WPD / AutoA / AutoB) | Review? | Time |",
-            "| :--- | :--- | :---: | :---: | ---: | ---: | ---: | :---: | :---: | ---: |",
+            "| Figure | Domain | Arms (P/G) | Type | Full MAE (`nMAE`) | Min X-Cov | RT F1 | HR (Pub / WPD / A-Strict / A-Orac / B) | Review? | Time |",
+            "| :--- | :--- | :---: | :---: | :---: | ---: | ---: | :---: | :---: | ---: |",
         ]
     for r in rows:
         if r.gt_hr is not None:
             hr_cell = (
                 f"{_fmt(r.gt_hr, '.2f')} / {_fmt(r.wpd_hr, '.2f')} / "
-                f"{_fmt(r.pred_hr, '.2f')} / {_fmt(r.tier_b_hr, '.2f')}"
+                f"{_fmt(r.pred_hr_strict, '.2f')} / {_fmt(r.pred_hr, '.2f')} / {_fmt(r.tier_b_hr, '.2f')}"
             )
         else:
             hr_cell = "—"
@@ -1198,8 +1595,8 @@ def render_benchmark_markdown(
         err_flag = f"ERR: {r.error[:24]}" if r.error else ("Yes" if r.needs_review else "No")
         row_str = (
             f"| `{r.figure_id}` | {r.domain} | {r.pred_n_arms}/{r.gt_n_arms} | {ct_cell} | "
-            f"{_fmt(r.curve_mae)} | {_fmt(r.curve_max_err)} | {_pct(r.rt_cell_exact_rate)} | "
-            f"{hr_cell} | {err_flag} | {r.elapsed_s:.1f}s |"
+            f"{_fmt(r.curve_full_span_mae)} ({_pct(r.curve_nmae)}) | {_pct(r.min_arm_x_span_coverage)} | "
+            f"{_pct(r.rt_cell_f1)} | {hr_cell} | {err_flag} | {r.elapsed_s:.1f}s |"
         )
         if has_qc:
             qc_cell = f"[QC]({r.qc_plot})" if r.qc_plot else "—"
@@ -1828,16 +2225,35 @@ def main(argv: Optional[list[str]] = None) -> None:
     )
     print(f"Evaluated {agg['n_succeeded']}/{agg['n_figures']} figures -> {args.out_dir / 'benchmark_report.md'}")
     print(f"  Arm count exact: {agg['arm_count_exact_rate'] * 100:.1f}% | Needs review: {agg['needs_review_rate'] * 100:.1f}%")
-    if agg.get("median_curve_mae") is not None:
-        print(f"  Curve MAE (median / mean): {agg['median_curve_mae']:.4f} / {agg['mean_curve_mae']:.4f}")
-    if agg.get("mean_rt_cell_exact_rate") is not None:
-        print(f"  Risk-table cell exact: {agg['mean_rt_cell_exact_rate'] * 100:.1f}% (n={agg['n_with_rt_gt']})")
+    if agg.get("median_curve_full_span_mae") is not None:
+        nmae_med = agg.get("median_curve_nmae")
+        nmae_s = f" | nMAE={nmae_med * 100:.2f}%" if nmae_med is not None else ""
+        print(
+            f"  Full-span Curve MAE (median / mean): {agg['median_curve_full_span_mae']:.4f} / "
+            f"{agg['mean_curve_full_span_mae']:.4f}{nmae_s}"
+        )
+    if agg.get("mean_rt_cell_f1") is not None:
+        print(
+            f"  Risk-table cell F1: {agg['mean_rt_cell_f1'] * 100:.1f}% "
+            f"(Rec={agg['mean_rt_cell_exact_rate'] * 100:.1f}% / Prec={agg['mean_rt_cell_precision'] * 100:.1f}%, "
+            f"n={agg['n_with_rt_gt']})"
+        )
     hr_blk = agg.get("hr_comparison_hr_only")
     if hr_blk:
-        for k, lbl in [("wpd_guyot", "WPD+Guyot"), ("auto_tier_a", "Auto Tier A"), ("auto_tier_b", "Auto Tier B"), ("hitl", "HITL")]:
+        for k, lbl in [
+            ("wpd_guyot", "WPD+Guyot"),
+            ("auto_tier_a_strict", "Tier A Strict"),
+            ("auto_tier_a", "Tier A Orac"),
+            ("auto_tier_b", "Tier B (+N)"),
+            ("hitl", "HITL"),
+        ]:
             if k in hr_blk and hr_blk[k]["median_log_abs_err"] is not None:
                 s = hr_blk[k]
-                print(f"  HR [{lbl:11s}]: med |log err|={s['median_log_abs_err']:.4f}, within ±10%={s['within_10pct_rate']*100:.1f}% (n={s['n_evaluated']}/{s['n_total']})")
+                print(
+                    f"  HR [{lbl:13s}]: med |log|={s['median_log_abs_err']:.4f}, "
+                    f"<=10%={s['within_10pct_rate']*100:.1f}% (ITT {s['itt_within_10pct_rate']*100:.1f}%), "
+                    f"n={s['n_evaluated']}/{s['n_total']}"
+                )
 
 
 if __name__ == "__main__":

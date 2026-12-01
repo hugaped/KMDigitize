@@ -33,23 +33,89 @@ class DecodedArmCurve:
     censor_counts: list[int] = field(default_factory=list)  # Multiplicity >= 1 per snapped censoring peak
 
 
-def _dominant_active_span(active: np.ndarray, max_gap_cols: int = 12) -> Optional[tuple[int, int]]:
-    """Find the longest contiguous active span after bridging short gaps <= max_gap_cols."""
+def _dominant_active_span(
+    active: np.ndarray,
+    max_gap_cols: Optional[int] = None,
+    col_y_prob: Optional[np.ndarray] = None,
+    curve_type: Literal["survival", "cuminc"] = "survival",
+) -> Optional[tuple[int, int]]:
+    """Find the active curve span, bridging DPI-relative gaps and monotonically consistent occlusion segments."""
+    W = int(len(active))
     idx = np.where(active)[0]
     if len(idx) < 2:
         return None
+    eff_gap = int(max_gap_cols) if max_gap_cols is not None else max(12, int(round(0.035 * W)))
     runs: list[list[int]] = [[int(idx[0]), int(idx[0])]]
     for c in idx[1:]:
         ci = int(c)
-        if ci - runs[-1][1] <= max_gap_cols + 1:
+        if ci - runs[-1][1] <= eff_gap + 1:
             runs[-1][1] = ci
         else:
             runs.append([ci, ci])
+
     # Pick the run with the largest number of active pixels (ties broken by span length)
-    best = max(runs, key=lambda r: (int(np.sum(active[r[0] : r[1] + 1])), r[1] - r[0]))
-    if best[1] - best[0] < 1:
+    best_i = max(range(len(runs)), key=lambda i: (int(np.sum(active[runs[i][0] : runs[i][1] + 1])), runs[i][1] - runs[i][0]))
+    span_lo, span_hi = runs[best_i][0], runs[best_i][1]
+
+    # Merge any additional substantive active runs (>= 1.5% of width, >= 10 active cols) separated by
+    # an occlusion gap (e.g. text callout or curve crossing) when monotonically consistent in y!
+    # Guard against bridging a tiny left corner stub across a wide void onto a flat upper-margin table rule.
+    min_sub_cols = max(10, int(round(0.015 * W)))
+    max_occ_gap = max(eff_gap, int(round(0.22 * W)))
+    if len(runs) >= 2 and col_y_prob is not None and col_y_prob.ndim == 2 and col_y_prob.shape[1] == W:
+        H = int(col_y_prob.shape[0])
+        y_tol = max(8.0, 0.04 * float(H))
+        peak_y = np.argmax(col_y_prob, axis=0).astype(np.float64)
+
+        def _run_edge_ys(r0: int, r1: int) -> tuple[float, float, float]:
+            ac = np.where(active[r0 : r1 + 1])[0] + r0
+            k_e = min(5, len(ac))
+            ys_ac = peak_y[ac]
+            return float(np.median(ys_ac[:k_e])), float(np.median(ys_ac[-k_e:])), float(np.ptp(ys_ac))
+
+        # Keep only substantive runs (plus the dominant run)
+        sub_runs = [
+            (r[0], r[1], *_run_edge_ys(r[0], r[1]))
+            for i, r in enumerate(runs)
+            if i == best_i or int(np.sum(active[r[0] : r[1] + 1])) >= min_sub_cols
+        ]
+        # Expand left and right from the dominant run across monotonically consistent occlusion gaps
+        cur_yl, cur_yr, cur_yspan = _run_edge_ys(span_lo, span_hi)
+        cur_lo, cur_hi = span_lo, span_hi
+        changed = True
+        while changed:
+            changed = False
+            for r0, r1, r_yl, r_yr, r_yspan in sub_runs:
+                if r0 >= cur_lo and r1 <= cur_hi:
+                    continue
+                if r0 > cur_hi and (r0 - cur_hi) <= max_occ_gap:
+                    # Do not bridge across a wide gap (> 8% W) onto a flat upper-margin table rule
+                    if (r0 - cur_hi) > int(round(0.08 * W)) and r_yspan <= 3.0 and r_yl < 0.20 * float(H):
+                        continue
+                    # Do not bridge across an occlusion gap onto a disconnected inset/annotation with > 25% H vertical cliff
+                    if abs(r_yl - cur_yr) > 0.25 * float(H):
+                        continue
+                    mono_ok = (r_yl >= cur_yr - y_tol) if curve_type == "survival" else (r_yl <= cur_yr + y_tol)
+                    if mono_ok:
+                        cur_hi = r1
+                        cur_yr = r_yr
+                        changed = True
+                elif r1 < cur_lo and (cur_lo - r1) <= max_occ_gap:
+                    # Do not let a flat upper-margin table rule pull in a tiny left origin stub across a wide void
+                    if (cur_lo - r1) > int(round(0.08 * W)) and cur_yspan <= 3.0 and cur_yl < 0.20 * float(H):
+                        continue
+                    if abs(cur_yl - r_yr) > 0.25 * float(H):
+                        continue
+                    mono_ok = (r_yr <= cur_yl + y_tol) if curve_type == "survival" else (r_yr >= cur_yl - y_tol)
+                    if mono_ok:
+                        cur_lo = r0
+                        cur_yl = r_yl
+                        changed = True
+        span_lo, span_hi = cur_lo, cur_hi
+
+    if span_hi - span_lo < 1:
         return None
-    return best[0], best[1]
+    return span_lo, span_hi
 
 
 def decode_monotonic_step_curve(
@@ -93,7 +159,7 @@ def decode_monotonic_step_curve(
             clamped_pins.append((cx, cy))
 
     active = np.asarray(exist_prob, dtype=np.float64) >= exist_thresh
-    span = _dominant_active_span(active, max_gap_cols=12)
+    span = _dominant_active_span(active, max_gap_cols=None, col_y_prob=p, curve_type=curve_type)
     if span is None:
         if len(clamped_pins) >= 2:
             xs_p = [c for c, _ in clamped_pins]

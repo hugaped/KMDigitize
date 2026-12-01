@@ -18,6 +18,40 @@ import numpy as np
 
 
 _NUM_RE = re.compile(r"^[+-]?(?:\d+[.,]?\d*|[.,]\d+)\s*%?$")
+_PER_100K_RE = re.compile(r"(?:\bper\s+|/\s*)[1lI][0oO]{2}[\s,\.]?[0oO]{3}\b", re.IGNORECASE)
+_PER_10K_RE = re.compile(r"(?:\bper\s+|/\s*)[1lI][0oO][\s,\.]?[0oO]{3}\b", re.IGNORECASE)
+_PER_1K_RE = re.compile(
+    r"(?:(?:\bper\s+|/\s*)[1lI][\s,\.]?[0oO]{3}\b|\bper\s+thousand\b|\b[1lI][\s,][0oO]{3}\s+(?:women|men|patients|persons|subjects|people|person[- ]?years))",
+    re.IGNORECASE,
+)
+
+
+def y_scale_divisor(y_scale: Optional[str]) -> float:
+    """Return numeric divisor mapping calibrated Y values into [0, 1] proportion."""
+    s = (y_scale or "proportion").strip().lower()
+    if s == "percent":
+        return 100.0
+    if s == "per_1000":
+        return 1000.0
+    if s == "per_10000":
+        return 10000.0
+    if s == "per_100000":
+        return 100000.0
+    return 1.0
+
+
+def detect_y_scale_from_title(title_text: str) -> Optional[str]:
+    """Detect epidemiological rate denominators ('per 1,000', 'per 10,000', 'per 100,000') in Y-axis title text."""
+    s = (title_text or "").strip()
+    if not s:
+        return None
+    if _PER_100K_RE.search(s):
+        return "per_100000"
+    if _PER_10K_RE.search(s):
+        return "per_10000"
+    if _PER_1K_RE.search(s):
+        return "per_1000"
+    return None
 
 
 @dataclass
@@ -28,6 +62,7 @@ class TickObservation:
     raw_text: str
     parsed_value: Optional[float] = None
     has_percent: bool = False
+    confidence: float = 1.0
 
 
 @dataclass
@@ -41,7 +76,7 @@ class AxisCalibration:
     y_intercept: float
     x_residual_px: float
     y_residual_px: float
-    y_scale: str              # "proportion" or "percent"
+    y_scale: str              # "proportion", "percent", "per_1000", "per_10000", or "per_100000"
     x_inliers: int
     y_inliers: int
     warnings: list[str] = field(default_factory=list)
@@ -64,9 +99,9 @@ def parse_tick_number(raw_text: str) -> tuple[Optional[float], bool]:
     s = raw_text.strip()
     if not s:
         return None, False
-    # Strip trailing/leading axis tick-stroke punctuation artifacts (e.g. '100 :', '50 -', '| 0')
-    s = re.sub(r"[\s:;|_—–'\"]+$", "", s)
-    s = re.sub(r"^[\s:;|_—–'\"]+", "", s)
+    # Strip trailing/leading axis tick-stroke punctuation artifacts (e.g. '100 :', '50 -', '| 0', '60 ·')
+    s = re.sub(r"[\s:;|_—–'\"·•∙°]+$", "", s)
+    s = re.sub(r"^[\s:;|_—–'\"·•∙°]+", "", s)
     s = re.sub(r"\s*-\s*$", "", s)
     # Fix common OCR letter-digit confusions on numeric axis strips
     s = s.replace("O", "0").replace("o", "0").replace("l", "1").replace("I", "1")
@@ -110,6 +145,7 @@ def _fit_ransac_huber_1d(
     best_inliers = np.zeros(n, dtype=bool)
     best_count = -1
     best_err = float("inf")
+    best_span = -1.0
 
     for i in range(n):
         for j in range(i + 1, n):
@@ -126,9 +162,17 @@ def _fit_ransac_huber_1d(
             inliers = err_px <= inlier_tol_px
             cnt = int(inliers.sum())
             med_err = float(np.median(err_px[inliers])) if cnt >= 2 else float("inf")
-            if cnt > best_count or (cnt == best_count and med_err < best_err):
+            span = float(np.max(px[inliers]) - np.min(px[inliers])) if cnt >= 2 else 0.0
+            # Prefer more inliers; on exact ties (especially cnt == 2 where med_err == 0), prefer wider pixel span!
+            better = (
+                cnt > best_count
+                or (cnt == best_count and med_err < best_err - 1e-6)
+                or (cnt == best_count and abs(med_err - best_err) <= 1e-6 and span > best_span)
+            )
+            if better:
                 best_count = cnt
                 best_err = med_err
+                best_span = span
                 best_inliers = inliers
 
     used_fallback = False
@@ -219,11 +263,12 @@ def calibrate_axes(
     y_in = int(y_mask.sum())
 
     # H3: Compute y_scale strictly over RANSAC INLIERS so a rejected OCR outlier (e.g. '1.0' -> '10')
-    # cannot flip a [0, 1] proportion axis into 'percent'!
+    # cannot flip a [0, 1] proportion axis into 'percent'! Any inlier > 1.05 cannot be a [0, 1] proportion
+    # (captures rare-event percent cumulative-incidence axes like 0.0..1.4% without explicit '%' signs).
     y_inlier_vals = [v for v, ok in zip(y_val_list, y_mask.tolist()) if ok]
     y_inlier_pcts = [p for p, ok in zip(pct_flags, y_mask.tolist()) if ok]
     max_y = max(y_inlier_vals) if y_inlier_vals else 1.0
-    y_scale = "percent" if (any(y_inlier_pcts) or max_y > 1.5) else "proportion"
+    y_scale = "percent" if (any(y_inlier_pcts) or max_y > 1.05) else "proportion"
 
     # Detect broken y-axis (lone 0 tick rejected below a tight linear upper scale, e.g. 0 // 50..100)
     y_outlier_vals = [v for v, ok in zip(y_val_list, y_mask.tolist()) if not ok]
@@ -251,6 +296,14 @@ def calibrate_axes(
         warnings.append(f"Rejected {len(x_px_list) - x_in} outlier x-tick OCR reading(s)")
     if y_in < len(y_px_list):
         warnings.append(f"Rejected {len(y_px_list) - y_in} outlier y-tick OCR reading(s)")
+    if x_in == 2 and len(x_px_list) >= 4:
+        warnings.append(
+            f"Low x-axis RANSAC inlier support ({x_in}/{len(x_px_list)} ticks) — review x-axis ticks manually"
+        )
+    if y_in == 2 and len(y_px_list) >= 4:
+        warnings.append(
+            f"Low y-axis RANSAC inlier support ({y_in}/{len(y_px_list)} ticks) — review y-axis ticks manually"
+        )
 
     return AxisCalibration(
         x_slope=xs,

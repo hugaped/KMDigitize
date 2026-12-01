@@ -353,6 +353,86 @@ def pack_stage1_detections(
         key=lambda p: p[1],
     )
 
+    # Rescue valid collinear YOLO tick detections when an oversized plot_panel swallowed
+    # the risk table (panel.y2 too low) or left Y-axis margin (panel.x1 too far left).
+    def _dominant_collinear_cluster(
+        pts: list[tuple[float, float]],
+        ortho_idx: int,
+        axis_idx: int,
+        band_tol: float,
+        prefer_max_ortho: bool,
+    ) -> list[tuple[float, float]]:
+        if len(pts) < 2:
+            return []
+        best_cluster: list[tuple[float, float]] = []
+        best_key: tuple[int, float, float] = (0, 0.0, 0.0)
+        for p in pts:
+            ref_o = p[ortho_idx]
+            grp = [q for q in pts if abs(q[ortho_idx] - ref_o) <= band_tol]
+            if len(grp) < 2:
+                continue
+            span = max(q[axis_idx] for q in grp) - min(q[axis_idx] for q in grp)
+            if span < 12.0:
+                continue
+            med_o = float(np.median([q[ortho_idx] for q in grp]))
+            # Prefer larger count, wider span, and main-panel position (bottommost X / leftmost Y vs zoomed insets)
+            pos_pref = med_o if prefer_max_ortho else -med_o
+            key = (len(grp), round(span / 40.0), pos_pref)
+            if key > best_key:
+                best_key = key
+                best_cluster = grp
+        return sorted(best_cluster, key=lambda q: q[axis_idx])
+
+    if len(x_ticks) < 2:
+        raw_x_cands = [
+            (0.5 * (d.box.x1 + d.box.x2), 0.5 * (d.box.y1 + d.box.y2))
+            for d in detections
+            if d.cls_name == "x_tick_spine"
+            and (panel.x1 - 35.0 <= 0.5 * (d.box.x1 + d.box.x2) <= panel.x2 + 35.0)
+            and (panel.y1 + 0.30 * ph <= 0.5 * (d.box.y1 + d.box.y2) <= float(orig_h))
+        ]
+        rescued_x = _dominant_collinear_cluster(
+            raw_x_cands,
+            ortho_idx=1,
+            axis_idx=0,
+            band_tol=max(14.0, 0.03 * float(orig_h)),
+            prefer_max_ortho=True,
+        )
+        if len(rescued_x) >= 2:
+            x_ticks = rescued_x
+            med_xy = float(np.median([p[1] for p in rescued_x]))
+            if panel.y1 + 0.25 * ph <= med_xy < panel.y2 - 18.0:
+                panel = BBox(x1=panel.x1, y1=panel.y1, x2=panel.x2, y2=med_xy)
+                ph = max(panel.height, 1.0)
+                warnings.append(
+                    f"Tightened oversized plot_panel bottom edge to rescued x-tick line (y={med_xy:.1f})."
+                )
+
+    if len(y_ticks) < 2:
+        raw_y_cands = [
+            (0.5 * (d.box.x1 + d.box.x2), 0.5 * (d.box.y1 + d.box.y2))
+            for d in detections
+            if d.cls_name == "y_tick_spine"
+            and (panel.y1 - 35.0 <= 0.5 * (d.box.y1 + d.box.y2) <= panel.y2 + 35.0)
+            and (0.0 <= 0.5 * (d.box.x1 + d.box.x2) <= panel.x1 + 0.45 * pw)
+        ]
+        rescued_y = _dominant_collinear_cluster(
+            raw_y_cands,
+            ortho_idx=0,
+            axis_idx=1,
+            band_tol=max(14.0, 0.03 * float(orig_w)),
+            prefer_max_ortho=False,
+        )
+        if len(rescued_y) >= 2:
+            y_ticks = rescued_y
+            med_yx = float(np.median([p[0] for p in rescued_y]))
+            if panel.x1 + 18.0 < med_yx <= panel.x2 - 0.25 * pw:
+                panel = BBox(x1=med_yx, y1=panel.y1, x2=panel.x2, y2=panel.y2)
+                pw = max(panel.width, 1.0)
+                warnings.append(
+                    f"Tightened oversized plot_panel left edge to rescued y-tick line (x={med_yx:.1f})."
+                )
+
     return Stage1LayoutResult(
         plot_panel=panel,
         x_axis_region=x_axis_box,

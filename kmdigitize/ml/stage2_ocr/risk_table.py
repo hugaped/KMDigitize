@@ -11,7 +11,8 @@ import numpy as np
 from kmdigitize.schema import BBox
 
 
-_CELL_RE = re.compile(r"^\s*([\d,]+)(?:\s*\(\s*([\d,]+)\s*\))?\s*$")
+_CELL_RE = re.compile(r"^\s*([\d,]+)(?:\s*[\(\[]\s*([\d,]+)\s*[\)\]])?\s*$")
+_CELL_CLIPPED_PAREN_RE = re.compile(r"^\s*([\d,]+)\s*[\(\[]\s*([\d,]*)\s*$")
 _PARENS_ONLY_RE = re.compile(r"^\s*\(\s*([\d,]+)\s*\)\s*$")
 _DECIMAL_RE = re.compile(r"^\s*\d+\.\d+\s*%?\s*$")
 _REDACTED_RE = re.compile(r"^\s*(?:<|<=|≤)\s*(\d+)\s*$")
@@ -48,14 +49,20 @@ class ParsedRiskTable:
 
 
 def parse_risk_cell(text: str) -> tuple[Optional[int], Optional[int]]:
-    """Parse '17,662', '120 (14)', or '84' -> (n_risk, optional_aux_count)."""
+    """Parse '17,662', '120 (14)', '171 (0', or '84' -> (n_risk, optional_aux_count)."""
     cleaned = text.strip().replace("O", "0").replace("o", "0").replace("l", "1").replace("I", "1")
     m = _CELL_RE.match(cleaned)
-    if not m:
-        return None, None
-    n_risk = int(m.group(1).replace(",", ""))
-    aux = int(m.group(2).replace(",", "")) if m.group(2) else None
-    return n_risk, aux
+    if m:
+        n_risk = int(m.group(1).replace(",", ""))
+        aux = int(m.group(2).replace(",", "")) if m.group(2) else None
+        return n_risk, aux
+    # Tolerate OCR-clipped trailing closing parenthesis (e.g. '171 (0' or '171 (')
+    m2 = _CELL_CLIPPED_PAREN_RE.match(cleaned)
+    if m2:
+        n_risk = int(m2.group(1).replace(",", ""))
+        aux = int(m2.group(2).replace(",", "")) if m2.group(2) else None
+        return n_risk, aux
+    return None, None
 
 
 def parse_interleaved_event(text: str) -> Optional[int]:
@@ -107,12 +114,13 @@ def parse_risk_table_tokens(
             row_clusters[-1].append(tok)
 
     risk_header_re = re.compile(
-        r"(no\.?\s*at\s*risk|numbers?\s+at\s+risk|patients?\s+at\s+risk|subjects?\s+at\s+risk|"
-        r"no\.?\s*of\s*patients?\b|\bat\s+risk\b)",
+        r"(no\.?\s*(?:at|t)\s*t?\s*risk|numbers?\s+at\s+risk|patients?\s+at\s+risk|subjects?\s+at\s+risk|"
+        r"no\.?\s*of\s*patients?\b|\bat\s*risk\b|\batr[is]k\b)",
         re.IGNORECASE,
     )
     stop_section_re = re.compile(
-        r"(no\.?\s*of\s*(events?|censored)|numbers?\s+of\s*(events?|censored)|cumulative\s+(events?|censored|incidence))",
+        r"(no\.?\s*of\s*(events?|censored)|numbers?\s+of\s*(events?|censored)|"
+        r"cumulative\s+(?:no\.?\s*of\s*)?(events?|censored|incidence))",
         re.IGNORECASE,
     )
     aux_censor_re = re.compile(
@@ -141,23 +149,32 @@ def parse_risk_table_tokens(
     any_aux = False
     any_iv = False
     pending_label_parts: list[tuple[float, str]] = []  # Wrapped label line preceding a numeric row
+    skipped_inline_events = False
 
     for cluster in row_clusters:
         cluster.sort(key=lambda t: t.cx)
         row_text = " ".join(t.text.strip() for t in cluster)
         row_cy = float(np.mean([t.cy for t in cluster]))
 
-        # Stop cleanly if a stacked "No. of Events" / "Cumulative Events" sub-table starts after risk rows
+        in_table_tokens = [t for t in cluster if t.cx >= panel_left_x - col_spacing * 0.35]
+        n_int_cells = sum(1 for t in in_table_tokens if parse_risk_cell(t.text)[0] is not None)
+
+        # Handle stacked "No. of Events" / "Cumulative Events" sub-tables vs per-arm interleaved event rows:
+        # - A standalone section header (n_int_cells == 0) after risk rows starts a stacked sub-table -> stop cleanly.
+        # - A numeric data row labeled 'Cumulative no. of events' (n_int_cells >= 2) inside a per-arm block
+        #   (e.g. Arm header -> Cumulative events row -> No. at risk row) -> skip ONLY this row without breaking!
         if stop_section_re.search(row_text) and not risk_header_re.search(row_text):
+            if n_int_cells >= 2:
+                skipped_inline_events = True
+                warnings.append(f"Skipped inline cumulative-events row ('{row_text[:48]}')")
+                continue
             if n_risk_matrix:
                 warnings.append(f"Stopped before stacked sub-table header ('{row_text}')")
                 break
             continue
 
-        # Drop standard "Number at risk" header row (only if it has no numeric cells)
-        in_table_tokens = [t for t in cluster if t.cx >= panel_left_x - col_spacing * 0.35]
-        n_int_cells = sum(1 for t in in_table_tokens if parse_risk_cell(t.text)[0] is not None)
-        if risk_header_re.search(row_text) and n_int_cells == 0:
+        # Drop standard "Number at risk" header row (even if 1 stray digit/0 noise token landed on it)
+        if risk_header_re.search(row_text) and n_int_cells <= 1:
             header_texts.append(row_text)
             continue
 
@@ -237,9 +254,23 @@ def parse_risk_table_tokens(
                     pending_label_parts.append((row_cy, frag))
             continue
 
+        # Skip strictly/predominantly INCREASING integer rows (unlabeled cumulative-events rows: e.g. 60, 160, 214, 295, 402!)
+        valid_seq = [v for v in row_nr if v is not None]
+        if len(valid_seq) >= 3:
+            diffs_seq = [valid_seq[i + 1] - valid_seq[i] for i in range(len(valid_seq) - 1)]
+            n_inc = sum(1 for d in diffs_seq if d > 0)
+            n_dec = sum(1 for d in diffs_seq if d < 0)
+            if n_inc >= 2 and n_dec == 0 and valid_seq[-1] > max(1, valid_seq[0]) * 1.5:
+                skipped_inline_events = True
+                warnings.append("Skipped monotonically increasing integer row (likely cumulative events)")
+                continue
+
         # Prepend any pending wrapped label line directly above this numeric row
-        prefix_frags = [frag for py, frag in pending_label_parts if (row_cy - py) <= 2.6 * eff_tol]
+        # (allow wider vertical span when an inline cumulative-events row sat between arm title and No. at risk)
+        max_pend_dist = (6.0 if skipped_inline_events else 2.6) * eff_tol
+        prefix_frags = [frag for py, frag in pending_label_parts if (row_cy - py) <= max_pend_dist]
         pending_label_parts.clear()
+        skipped_inline_events = False
         full_label = " ".join(prefix_frags + label_parts).strip()
         lbl = full_label or f"Arm {len(row_labels) + 1}"
 
@@ -264,6 +295,15 @@ def parse_risk_table_tokens(
                         f"Row '{lbl}' col {c_i} (t={tick_vals_sorted[c_i]:g}): n.risk increased ({prev_val} -> {val}) — check OCR"
                     )
                 prev_val = val
+
+    # Drop stray 1-cell noise/header rows when >= 2 substantive multi-column arm rows exist
+    substantive = [sum(v is not None for v in r) >= 3 for r in n_risk_matrix]
+    if sum(substantive) >= 2 and any(sum(v is not None for v in r) <= 1 for r in n_risk_matrix):
+        keep_idx = [i for i, r in enumerate(n_risk_matrix) if sum(v is not None for v in r) >= 2]
+        row_labels = [row_labels[i] for i in keep_idx]
+        n_risk_matrix = [n_risk_matrix[i] for i in keep_idx]
+        aux_matrix = [aux_matrix[i] for i in keep_idx]
+        iv_matrix = [iv_matrix[i] for i in keep_idx]
 
     if not n_risk_matrix and not warnings:
         warnings.append("No numeric risk-table rows detected")

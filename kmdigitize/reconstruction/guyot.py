@@ -109,6 +109,9 @@ def _allocate_cens_to_steps(
     return c_step
 
 
+from kmdigitize.ml.stage2_ocr.calibration import y_scale_divisor
+
+
 def _prepare_curve(
     times: np.ndarray,
     values: np.ndarray,
@@ -119,8 +122,12 @@ def _prepare_curve(
     """Normalize input curve to monotonic non-increasing survival S(t) in [0, 1] anchored at (start_time, 1)."""
     t = np.asarray(times, dtype=np.float64)
     s = np.asarray(values, dtype=np.float64)
-    if len(s) > 0 and (y_scale == "percent" or float(np.max(s)) > 1.05):
-        s = s / 100.0
+    div = y_scale_divisor(y_scale)
+    if len(s) > 0:
+        if div > 1.0:
+            s = s / div
+        elif float(np.max(s)) > 1.05:
+            s = s / 100.0
     if curve_type in ("cuminc", "cumulative_incidence"):
         s = 1.0 - s
     s = np.clip(s, 0.0, 1.0)
