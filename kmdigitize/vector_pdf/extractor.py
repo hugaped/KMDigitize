@@ -114,6 +114,10 @@ class VectorKMExtraction:
     curve_type: str = "survival"  # "survival" or "cumulative_incidence"
     calibration: Optional[AxisCalibration] = None
     plot_panel: Optional[BBox] = None
+    page_width: Optional[float] = None
+    page_height: Optional[float] = None
+    x_ticks_obs: list[TickObservation] = field(default_factory=list)
+    y_ticks_obs: list[TickObservation] = field(default_factory=list)
     arms: list[VectorArmResult] = field(default_factory=list)
     risk_table_times: list[float] = field(default_factory=list)
     risk_table_rows: list[list[int]] = field(default_factory=list)
@@ -507,6 +511,10 @@ def extract_km_from_primitives(
         curve_type=curve_type,
         calibration=calib,
         plot_panel=panel,
+        page_width=float(page_width),
+        page_height=float(page_height),
+        x_ticks_obs=x_obs,
+        y_ticks_obs=y_obs,
         arms=arms,
         risk_table_times=risk_times,
         risk_table_rows=risk_rows,
@@ -515,11 +523,14 @@ def extract_km_from_primitives(
 
 
 def _pdf_page_to_primitives(pdf_path: Path, page_index: int = 0) -> tuple[list[VectorSegment], list[TextSpan], float, float]:
-    """Extract normalized VectorSegments and TextSpans from a PDF page using PyMuPDF (fitz)."""
+    """Extract normalized VectorSegments and TextSpans from a PDF page using PyMuPDF."""
     try:
-        import fitz  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise ImportError("PyMuPDF (`pip install pymupdf`) is required to read PDF files directly.") from exc
+        import pymupdf as fitz  # type: ignore[import-not-found]
+    except ImportError:
+        try:
+            import fitz  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError("PyMuPDF (`pip install pymupdf`) is required to read PDF files directly.") from exc
 
     doc = fitz.open(str(pdf_path))
     try:

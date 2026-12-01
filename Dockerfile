@@ -22,15 +22,30 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Copy package metadata first for Docker layer caching
+# Copy package metadata first and install third-party deps in a cached Docker layer
+# so code-only edits to kmdigitize/ rebuild in seconds without re-downloading wheels!
 COPY pyproject.toml README.md ./
+RUN pip install --upgrade pip \
+    && pip install --no-cache-dir \
+        "setuptools>=68.0" \
+        "wheel" \
+        "numpy>=1.26" \
+        "scipy>=1.11" \
+        "matplotlib>=3.8" \
+        "pillow>=10.0" \
+        "pandas>=2.1" \
+        "pydantic>=2.6" \
+        "streamlit>=1.51,<2.0" \
+        "plotly>=5.20,<7.0" \
+        "onnxruntime>=1.18" \
+        "rapidocr-onnxruntime>=1.3" \
+        "pymupdf>=1.24"
+
+# Copy application source and install package cleanly without re-resolving deps
 COPY kmdigitize ./kmdigitize
 COPY app.py ./
 COPY .streamlit ./.streamlit
-
-# Install KMDigitize with the lightweight offline CPU app dependencies (no PyTorch/CUDA)
-RUN pip install --upgrade pip \
-    && pip install --no-cache-dir ".[app]"
+RUN pip install --no-cache-dir --no-deps --no-build-isolation .
 
 # Create non-root user, mount point for ONNX weights, and pre-warm RapidOCR + Matplotlib caches
 # so the container launches fast and works 100% air-gapped offline.

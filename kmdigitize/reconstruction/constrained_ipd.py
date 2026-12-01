@@ -932,7 +932,7 @@ def reconstruct_ipd_ensemble(
     t_norm, s_norm = _prepare_curve(times, survival, curve_type=curve_type, y_scale=y_scale, start_time=eff_start)
     rng = np.random.default_rng(seed)
     members: list[GuyotResult] = []
-    medians: list[float] = []
+    medians_all: list[float] = []
     rmsts: list[float] = []
     lm_collect: dict[float, list[float]] = {float(lt): [] for lt in (landmark_times or [])}
 
@@ -970,8 +970,8 @@ def reconstruct_ipd_ensemble(
         )
         members.append(res)
         st = compute_arm_summary(res.ipd, landmark_times=landmark_times, rmst_tau=rmst_tau, start_time=eff_start)
-        if st.median is not None:
-            medians.append(st.median)
+        # Keep Not Reached (None) draws as +inf so percentiles never condition only on finite draws!
+        medians_all.append(float(st.median) if st.median is not None else float("inf"))
         rmsts.append(st.rmst)
         for lt, (sv, _, _) in st.landmarks.items():
             lm_collect[lt].append(sv)
@@ -984,7 +984,24 @@ def reconstruct_ipd_ensemble(
             float(np.percentile(arr, 95)),
         )
 
-    med_p05, med_p50, med_p95 = _pcts(medians) if medians else (None, None, None)
+    def _median_pcts(vals: list[float]) -> tuple[Optional[float], Optional[float], Optional[float]]:
+        if not vals:
+            return (None, None, None)
+        arr = np.sort(np.asarray(vals, dtype=np.float64))
+        n = len(arr)
+        out: list[Optional[float]] = []
+        for q in (5.0, 50.0, 95.0):
+            pos = (q / 100.0) * (n - 1)
+            lo = int(np.floor(pos))
+            hi = int(np.ceil(pos))
+            if not np.isfinite(arr[lo]) or not np.isfinite(arr[hi]):
+                out.append(None)
+            else:
+                frac = pos - lo
+                out.append(float(arr[lo] + frac * (arr[hi] - arr[lo])))
+        return (out[0], out[1], out[2])
+
+    med_p05, med_p50, med_p95 = _median_pcts(medians_all)
     rmst_p05, rmst_p50, rmst_p95 = _pcts(rmsts)
     lm_intervals = {lt: _pcts(vs) for lt, vs in lm_collect.items() if vs}
     exact_match = (point.risk_table_mae is None) or (point.risk_table_mae <= 1e-9)

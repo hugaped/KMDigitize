@@ -105,38 +105,72 @@ def _extraction_to_metadata(
                 linetype=arm.dashes or "solid",
                 linewidth_pt=1.5,
                 n_init=n_init_val,
-                steps_data=[(float(t), float(s)) for t, s in zip(arm.times.tolist(), arm.survivals.tolist())],
+                steps_data=[(float(t), float(s * y_mult)) for t, s in zip(arm.times.tolist(), arm.survivals.tolist())],
                 steps_px=[(float(x), float(y)) for x, y in zip(px_x.tolist(), px_y.tolist())],
                 censoring=censor_pts,
             )
         )
 
-    # Synthesize dense calibration ticks along the exact vector spines
-    t_min = float(min(a.times.min() for a in ext.arms)) if ext.arms else 0.0
-    t_max = float(max(a.times.max() for a in ext.arms)) if ext.arms else 1.0
+    # Prefer actual extracted vector ticks (preserves truncated-y & low-incidence axes); fall back to dense synthetic ticks
     x_ticks: list[AxisTick] = []
-    for tv in np.linspace(t_min, t_max, 5):
-        tx_pdf, _ = ext.calibration.data_to_px(tv, 0.0)
-        x_ticks.append(
-            AxisTick(
-                value=float(tv),
-                label=f"{tv:.1f}",
-                tick_px_x=float((float(tx_pdf) - crop_x0) * scale_x),
-                tick_px_y=panel_px.y2,
+    if ext.x_ticks_obs:
+        for obs in ext.x_ticks_obs:
+            if obs.parsed_value is None:
+                continue
+            x_ticks.append(
+                AxisTick(
+                    value=float(obs.parsed_value),
+                    label=obs.raw_text.strip() or f"{obs.parsed_value:g}",
+                    tick_px_x=float((float(obs.px) - crop_x0) * scale_x),
+                    tick_px_y=panel_px.y2,
+                )
             )
-        )
-    y_lo, y_hi = (0.0, 100.0) if y_scale == "percent" else (0.0, 1.0)
+    if len(x_ticks) < 2:
+        t_min = float(min(a.times.min() for a in ext.arms)) if ext.arms else 0.0
+        t_max = float(max(a.times.max() for a in ext.arms)) if ext.arms else 1.0
+        x_ticks = []
+        for tv in np.linspace(t_min, t_max, 5):
+            tx_pdf, _ = ext.calibration.data_to_px(tv, 0.0)
+            x_ticks.append(
+                AxisTick(
+                    value=float(tv),
+                    label=f"{tv:.1f}",
+                    tick_px_x=float((float(tx_pdf) - crop_x0) * scale_x),
+                    tick_px_y=panel_px.y2,
+                )
+            )
+
     y_ticks: list[AxisTick] = []
-    for yv in np.linspace(y_lo, y_hi, 5):
-        _, ty_pdf = ext.calibration.data_to_px(0.0, yv)
-        y_ticks.append(
-            AxisTick(
-                value=float(yv),
-                label=f"{yv:.2f}",
-                tick_px_x=panel_px.x1,
-                tick_px_y=float((float(ty_pdf) - crop_y0) * scale_y),
+    if ext.y_ticks_obs:
+        for obs in ext.y_ticks_obs:
+            if obs.parsed_value is None:
+                continue
+            y_ticks.append(
+                AxisTick(
+                    value=float(obs.parsed_value),
+                    label=obs.raw_text.strip() or f"{obs.parsed_value:g}",
+                    tick_px_x=panel_px.x1,
+                    tick_px_y=float((float(obs.px) - crop_y0) * scale_y),
+                )
             )
-        )
+    if len(y_ticks) < 2:
+        y_lo, y_hi = (0.0, 100.0) if y_scale == "percent" else (0.0, 1.0)
+        y_ticks = []
+        for yv in np.linspace(y_lo, y_hi, 5):
+            _, ty_pdf = ext.calibration.data_to_px(0.0, yv)
+            y_ticks.append(
+                AxisTick(
+                    value=float(yv),
+                    label=f"{yv:.2f}",
+                    tick_px_x=panel_px.x1,
+                    tick_px_y=float((float(ty_pdf) - crop_y0) * scale_y),
+                )
+            )
+
+    t_min = float(min(tk.value for tk in x_ticks)) if x_ticks else 0.0
+    t_max = float(max(tk.value for tk in x_ticks)) if x_ticks else 1.0
+    y_lo = float(min(tk.value for tk in y_ticks)) if y_ticks else 0.0
+    y_hi = float(max(tk.value for tk in y_ticks)) if y_ticks else (100.0 if y_scale == "percent" else 1.0)
 
     rt_gt = RiskTableGroundTruth(present=False, style="none")
     if ext.risk_table_times and ext.risk_table_rows:
@@ -186,9 +220,12 @@ def mine_pdf_directory(
 ) -> dict[str, int]:
     """Scan all PDFs in pdf_dir, extract exact vector KM figures, and write raster+GT `.tar` shard."""
     try:
-        import fitz  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise SystemExit("PyMuPDF (`pip install pymupdf`) is required to mine PDFs.") from exc
+        import pymupdf as fitz  # type: ignore[import-not-found]
+    except ImportError:
+        try:
+            import fitz  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise SystemExit("PyMuPDF (`pip install pymupdf`) is required to mine PDFs.") from exc
 
     rng = np.random.default_rng(seed)
     out_tar.parent.mkdir(parents=True, exist_ok=True)

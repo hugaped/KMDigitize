@@ -40,8 +40,8 @@ ocr = [
     "rapidocr-onnxruntime>=1.3",
 ]
 app = [
-    "streamlit>=1.50",
-    "plotly>=5.20",
+    "streamlit>=1.51,<2.0",
+    "plotly>=5.20,<7.0",
     "onnxruntime>=1.18",
     "rapidocr-onnxruntime>=1.3",
     "pymupdf>=1.24",
@@ -54,6 +54,7 @@ dev = [
 [project.scripts]
 kmdigitize-gen = "kmdigitize.data_gen.py_generator.cli:main"
 kmdigitize-run = "kmdigitize.cli:main"
+kmdigitize-eval = "kmdigitize.eval_benchmark:main"
 
 [tool.setuptools.packages.find]
 include = ["kmdigitize*"]

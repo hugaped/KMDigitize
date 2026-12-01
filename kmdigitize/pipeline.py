@@ -56,6 +56,8 @@ from kmdigitize.ml.stage2_ocr.spine_refiner import SpineGeometry, detect_axis_sp
 from kmdigitize.ml.stage3_curves.model import propose_arm_seeds_from_pass1
 from kmdigitize.reconstruction.constrained_ipd import (
     EnsembleIPDResult,
+    PairwiseEnsembleHR,
+    compute_ensemble_pairwise_hr,
     reconstruct_ipd_constrained,
     reconstruct_ipd_ensemble,
 )
@@ -65,6 +67,7 @@ from kmdigitize.reconstruction.stats import (
     PairwiseComparisonStats,
     _first_crossing,
     _km_eval_at,
+    compute_arm_summary,
     compute_study_summary,
 )
 from kmdigitize.schema import BBox
@@ -147,11 +150,15 @@ class DigitizationState:
     arm_results_constrained: list[GuyotResult] = field(default_factory=list)
     arm_results_guyot: list[GuyotResult] = field(default_factory=list)
     ensemble_results: dict[int, EnsembleIPDResult] = field(default_factory=dict)
+    ensemble_pairwise_hrs: list[PairwiseEnsembleHR] = field(default_factory=list)
     arm_summaries: list[ArmSummaryStats] = field(default_factory=list)
     pairwise_comparisons: list[PairwiseComparisonStats] = field(default_factory=list)
     vector_extraction: Optional[VectorKMExtraction] = None
     panel_crop_offset: tuple[int, int] = (0, 0)
+    use_censoring_ticks: bool = True
     warnings: list[str] = field(default_factory=list)
+    _match_warnings: list[str] = field(default_factory=list)
+    _stage4_warnings: list[str] = field(default_factory=list)
     needs_review: bool = False
 
 
@@ -305,6 +312,208 @@ def _deduplicate_extracted_arms(
     return kept, dropped
 
 
+_NON_ARM_FLOATING_RE = re.compile(
+    r"(\bhr\b|hazard\s+ratio|log[\s-]?rank|\bp\s*[=<>≤≥]|95%\s*ci|\bci\b\s*[,:=]|"
+    r"\bmedian\b|\bmonths?\b|\byears?\b|\bdays?\b|\bweeks?\b|follow[\s-]?up|"
+    r"no\.?\s*at\s*risk|number\s+at\s+risk|overall\s+survival|progression[\s-]?free|"
+    r"event[\s-]?free|cumulative\s+incidence|probability|proportion|percent)",
+    re.IGNORECASE,
+)
+
+
+def _match_traced_arms_to_floating_labels(
+    arms: list[ExtractedArm],
+    image: Image.Image,
+    panel: BBox,
+    ocr: OfflineOCR,
+    legend_box: Optional[BBox] = None,
+    inset_boxes: Sequence[BBox] = (),
+    risk_table: Optional[ParsedRiskTable] = None,
+) -> None:
+    """Match swatch-free floating direct curve labels (e.g. NEJM/NICE CheckMate-816, AZD1222) to generic arms.
+
+    Groups vertically stacked multi-line text blocks inside the plot panel and right margin, filters
+    numeric/statistical callouts and boxed legends, deduplicates repeated in-panel vs right-margin
+    label pairs, and assigns each generic arm to its spatially closest label block via Hungarian matching.
+    """
+    generic_idx = [i for i, a in enumerate(arms) if re.fullmatch(r"Arm \d+", a.label or "") and len(a.steps_px) >= 2]
+    if not generic_idx:
+        return
+
+    srch = BBox(
+        x1=float(max(0.0, panel.x1 + 0.08 * panel.width)),
+        y1=float(max(0.0, panel.y1 - 8.0)),
+        x2=float(min(float(image.width), panel.x2 + 0.36 * panel.width)),
+        y2=float(min(float(image.height), panel.y2)),
+    )
+    if srch.width < 30.0 or srch.height < 30.0:
+        return
+
+    raw_toks = ocr.read_crop(image, srch)
+    if not raw_toks:
+        return
+
+    # 1. Keep only alphabetic arm-like text tokens outside a detected legend_box
+    #    (Stage 1 frequently tags floating direct arm labels as `inset_clutter`, so filter stat callouts by text,
+    #    while excluding compact boxed legends where text position does NOT correspond to individual curve heights!)
+    cand_toks: list[OCRToken] = []
+    for t in raw_toks:
+        txt = (t.text or "").strip()
+        if sum(ch.isalpha() for ch in txt) < 3:
+            continue
+        if _NON_ARM_FLOATING_RE.search(txt):
+            continue
+        if legend_box is not None and (
+            legend_box.x1 - 4.0 <= t.cx <= legend_box.x2 + 4.0
+            and legend_box.y1 - 4.0 <= t.cy <= legend_box.y2 + 4.0
+        ):
+            continue
+        cand_toks.append(t)
+
+    if not cand_toks:
+        return
+
+    # 2. Group vertically stacked multi-line label fragments into cohesive text blocks
+    #    (never merge a new line into a block that ALREADY matches a risk-table row label!)
+    rt_real_labels = (
+        [rl for rl in risk_table.row_labels if rl and not re.fullmatch(r"Arm \d+", rl.strip())]
+        if (risk_table is not None and risk_table.row_labels)
+        else []
+    )
+    cand_toks.sort(key=lambda t: (t.cy, t.cx))
+    med_h = float(np.median([max(6.0, t.box.height) for t in cand_toks]))
+    blocks: list[dict[str, object]] = []
+    for t in cand_toks:
+        placed = False
+        for blk in blocks:
+            bx1, by1, bx2, by2 = float(blk["x1"]), float(blk["y1"]), float(blk["x2"]), float(blk["y2"])
+            bcx = 0.5 * (bx1 + bx2)
+            bw = max(1.0, bx2 - bx1)
+            h_ov = min(t.box.x2, bx2) - max(t.box.x1, bx1)
+            aligned_x = (h_ov > 0.0) or (abs(t.cx - bcx) <= 0.45 * max(bw, t.box.width) + 28.0)
+            v_gap = t.box.y1 - by2
+            same_line = abs(t.cy - 0.5 * (by1 + by2)) <= 0.65 * med_h and abs(t.box.x1 - bx2) <= 2.2 * med_h
+            if (aligned_x and -0.4 * med_h <= v_gap <= max(14.0, 1.25 * med_h)) or same_line:
+                toks_list = blk["tokens"]
+                assert isinstance(toks_list, list)
+                if rt_real_labels and not same_line:
+                    cur_txt = " ".join(tk.text.strip() for tk in toks_list).strip()
+                    cur_best = max(_text_similarity(cur_txt, rl) for rl in rt_real_labels)
+                    merged_best = max(_text_similarity(f"{cur_txt} {t.text.strip()}", rl) for rl in rt_real_labels)
+                    # Do not glue a separate adjacent arm label onto an already-complete arm label!
+                    if cur_best >= 0.80 and merged_best <= cur_best + 0.02:
+                        continue
+                toks_list.append(t)
+                blk["x1"] = min(bx1, t.box.x1)
+                blk["y1"] = min(by1, t.box.y1)
+                blk["x2"] = max(bx2, t.box.x2)
+                blk["y2"] = max(by2, t.box.y2)
+                placed = True
+                break
+        if not placed:
+            blocks.append(
+                {
+                    "tokens": [t],
+                    "x1": float(t.box.x1),
+                    "y1": float(t.box.y1),
+                    "x2": float(t.box.x2),
+                    "y2": float(t.box.y2),
+                }
+            )
+
+    parsed_blocks: list[tuple[str, float, float]] = []
+    for blk in blocks:
+        toks_list = blk["tokens"]
+        assert isinstance(toks_list, list)
+        toks_list.sort(key=lambda tk: (round(tk.cy / max(med_h * 0.7, 1.0)), tk.cx))
+        full_txt = " ".join(tk.text.strip() for tk in toks_list).strip()
+        if sum(ch.isalpha() for ch in full_txt) < 3 or _NON_ARM_FLOATING_RE.search(full_txt):
+            continue
+        cx = 0.5 * (float(blk["x1"]) + float(blk["x2"]))
+        cy = 0.5 * (float(blk["y1"]) + float(blk["y2"]))
+        parsed_blocks.append((full_txt, cx, cy))
+
+    if not parsed_blocks:
+        return
+
+    # 3. Deduplicate repeated near-identical labels (e.g. in-panel & right-margin copies on CheckMate-816)
+    #    Use strict SequenceMatcher ratio (NOT substring bonus!) so 'Chemotherapy' never merges into 'Nivolumab + chemotherapy'!
+    def _clean_norm(s: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", (s or "").lower()).strip()
+
+    groups: list[list[tuple[str, float, float]]] = []
+    for pb in parsed_blocks:
+        merged = False
+        c_pb = _clean_norm(pb[0])
+        for grp in groups:
+            if SequenceMatcher(None, c_pb, _clean_norm(grp[0][0])).ratio() >= 0.85:
+                grp.append(pb)
+                merged = True
+                break
+        if not merged:
+            groups.append([pb])
+
+    # When a risk table has real non-generic arm names, prefer floating label groups matching those row labels
+    if rt_real_labels:
+        rt_matched_groups = [
+            grp for grp in groups if max(_text_similarity(grp[0][0], rl) for rl in rt_real_labels) >= 0.45
+        ]
+        if len(rt_matched_groups) >= len(generic_idx):
+            groups = rt_matched_groups
+
+    if not groups:
+        return
+
+    # 4. Score vertical/endpoint distance from each label group to each generic arm trajectory
+    n_g = len(generic_idx)
+    n_l = len(groups)
+    dist_mat = np.full((n_g, n_l), 1e6, dtype=np.float64)
+
+    for gi, arm_i in enumerate(generic_idx):
+        steps = arms[arm_i].steps_px
+        xs = [p[0] for p in steps]
+        min_x, max_x = min(xs), max(xs)
+        end_y = steps[-1][1]
+        for lj, grp in enumerate(groups):
+            best_d = 1e6
+            for _txt, bx, by in grp:
+                if bx > max_x + 15.0:
+                    d = abs(by - end_y) + 0.12 * (bx - max_x)
+                else:
+                    qx = float(np.clip(bx, min_x, max_x))
+                    y_at = eval_step_curve_y_at_x(steps, qx)
+                    d = abs(by - float(y_at)) if y_at is not None else 1e6
+                if d < best_d:
+                    best_d = d
+            dist_mat[gi, lj] = best_d
+
+    r_ind, c_ind = linear_sum_assignment(dist_mat)
+    max_dist = max(95.0, 0.30 * panel.height)
+    min_margin = max(12.0, 0.04 * panel.height)
+    # Global assignment gap: cost increase if we forbid the chosen pair (captures mutual exclusivity across arms!)
+    opt_total = float(sum(dist_mat[r, c] for r, c in zip(r_ind.tolist(), c_ind.tolist())))
+
+    for ri, ci in zip(r_ind.tolist(), c_ind.tolist()):
+        d_best = float(dist_mat[ri, ci])
+        alts = [float(dist_mat[ri, k]) for k in range(n_l) if k != ci]
+        local_margin = (min(alts) - d_best) if alts else 999.0
+        # Compute swap/alternative global margin by forbidding (ri, ci)
+        global_margin = local_margin
+        if n_g >= 2 and n_l >= 2:
+            alt_mat = dist_mat.copy()
+            alt_mat[ri, ci] = 1e6
+            ar, ac = linear_sum_assignment(alt_mat)
+            alt_total = float(sum(alt_mat[r, c] for r, c in zip(ar.tolist(), ac.tolist())))
+            if alt_total < 5e5:
+                global_margin = max(local_margin, alt_total - opt_total)
+        if d_best <= max_dist and (global_margin >= min_margin or n_g == 1):
+            arm_obj = arms[generic_idx[ri]]
+            chosen_lbl = groups[ci][0][0]
+            arm_obj.label = chosen_lbl
+            if arm_obj.n_init_hint is None:
+                arm_obj.n_init_hint = extract_n_from_label(chosen_lbl)
+
+
 def _match_traced_arms_to_legend(
     arms: list[ExtractedArm],
     image: Image.Image,
@@ -391,7 +600,9 @@ def _text_similarity(a: str, b: str) -> float:
     toks_a = set(ca.split())
     toks_b = set(cb.split())
     jaccard = len(toks_a & toks_b) / max(1, len(toks_a | toks_b))
-    substr_bonus = 0.85 if (ca in cb or cb in ca) and min(len(ca), len(cb)) >= 3 else 0.0
+    # Only grant substring bonus when strings have comparable lengths (prevents 'Chemotherapy' scoring 0.85 vs 'Nivolumab + chemotherapy'!)
+    len_ratio = min(len(ca), len(cb)) / max(1, max(len(ca), len(cb)))
+    substr_bonus = 0.85 if ((ca in cb or cb in ca) and min(len(ca), len(cb)) >= 3 and len_ratio >= 0.65) else 0.0
     return max(seq_sim, jaccard, substr_bonus)
 
 
@@ -679,9 +890,12 @@ def _render_pdf_page(
 ) -> Image.Image:
     """Render one page of a PDF to an RGB PIL image using PyMuPDF (fitz)."""
     try:
-        import fitz  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise ImportError("PyMuPDF (`pip install pymupdf`) is required to load PDF figures.") from exc
+        import pymupdf as fitz  # type: ignore[import-not-found]
+    except ImportError:
+        try:
+            import fitz  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError("PyMuPDF (`pip install pymupdf`) is required to load PDF figures.") from exc
 
     doc = fitz.open(str(pdf_path))
     try:
@@ -811,6 +1025,7 @@ class KMDigitizePipeline:
         n_init_overrides: Optional[dict[int, int]] = None,
         curve_type_override: Optional[Literal["survival", "cuminc"]] = None,
         start_time_override: Optional[float] = None,
+        use_censoring_ticks: bool = True,
     ) -> DigitizationState:
         """Digitize a single image or PDF page end-to-end into an editable ``DigitizationState``."""
         source_path: Optional[Path] = None
@@ -826,6 +1041,7 @@ class KMDigitizePipeline:
                         if v_ext.is_vector_km and v_ext.confidence >= 0.65 and v_ext.calibration is not None:
                             img = _render_pdf_page(source_path, page_index=page_index, dpi=200)
                             state = self._state_from_vector_pdf(source_path, img, v_ext)
+                            state.use_censoring_ticks = bool(use_censoring_ticks)
                             if n_init_overrides:
                                 state.n_init_overrides.update(n_init_overrides)
                             if curve_type_override is not None:
@@ -861,6 +1077,7 @@ class KMDigitizePipeline:
             image=upright,
             deskew_angle_deg=deskew_ang,
             layout=layout,
+            use_censoring_ticks=bool(use_censoring_ticks),
             warnings=list(layout.warnings),
         )
         if n_init_overrides:
@@ -887,16 +1104,74 @@ class KMDigitizePipeline:
     def _state_from_vector_pdf(
         self, source_path: Path, img: Image.Image, ext: VectorKMExtraction
     ) -> DigitizationState:
-        """Build a ``DigitizationState`` cleanly from an exact Vector PDF extraction."""
+        """Build a ``DigitizationState`` cleanly from an exact Vector PDF extraction (scaled to rendered img DPI)."""
         assert ext.calibration is not None
-        calib = ext.calibration
+        raw_calib = ext.calibration
+        # Scale all 72-DPI PDF point coordinates into rendered image pixel coordinates (e.g. 200 DPI = 2.778x)
+        sx = (
+            float(img.width) / float(ext.page_width)
+            if (ext.page_width is not None and ext.page_width > 0)
+            else (200.0 / 72.0)
+        )
+        sy = (
+            float(img.height) / float(ext.page_height)
+            if (ext.page_height is not None and ext.page_height > 0)
+            else (200.0 / 72.0)
+        )
+        calib = AxisCalibration(
+            x_slope=raw_calib.x_slope / sx,
+            x_intercept=raw_calib.x_intercept,
+            y_slope=raw_calib.y_slope / sy,
+            y_intercept=raw_calib.y_intercept,
+            x_residual_px=raw_calib.x_residual_px * sx,
+            y_residual_px=raw_calib.y_residual_px * sy,
+            y_scale=raw_calib.y_scale,
+            x_inliers=raw_calib.x_inliers,
+            y_inliers=raw_calib.y_inliers,
+            x_inlier_mask=list(raw_calib.x_inlier_mask),
+            y_inlier_mask=list(raw_calib.y_inlier_mask),
+            warnings=list(raw_calib.warnings),
+        )
+        scaled_panel: Optional[BBox] = None
+        if ext.plot_panel is not None:
+            p = ext.plot_panel
+            scaled_panel = BBox(
+                x1=float(np.clip(p.x1 * sx, 0.0, img.width)),
+                y1=float(np.clip(p.y1 * sy, 0.0, img.height)),
+                x2=float(np.clip(p.x2 * sx, 0.0, img.width)),
+                y2=float(np.clip(p.y2 * sy, 0.0, img.height)),
+            )
+        scaled_x_ticks = [
+            TickObservation(
+                px=float(t.px * sx),
+                raw_text=t.raw_text,
+                parsed_value=t.parsed_value,
+                has_percent=t.has_percent,
+            )
+            for t in ext.x_ticks_obs
+        ]
+        scaled_y_ticks = [
+            TickObservation(
+                px=float(t.px * sy),
+                raw_text=t.raw_text,
+                parsed_value=t.parsed_value,
+                has_percent=t.has_percent,
+            )
+            for t in ext.y_ticks_obs
+        ]
+
         ct: Literal["survival", "cuminc"] = "cuminc" if ext.curve_type in ("cuminc", "cumulative_incidence") else "survival"
+        y_mult = 100.0 if calib.y_scale == "percent" else 1.0
         arms: list[ExtractedArm] = []
         for idx, va in enumerate(ext.arms):
-            px_x, px_y = calib.data_to_px(
-                va.times, va.survivals * (100.0 if calib.y_scale == "percent" else 1.0)
-            )
+            arm_vals = va.survivals.astype(np.float64) * y_mult
+            px_x, px_y = calib.data_to_px(va.times, arm_vals)
             steps_px = [(float(x), float(y)) for x, y in zip(px_x.tolist(), px_y.tolist())]
+            censor_px: list[tuple[float, float]] = []
+            if len(va.censoring_times) > 0 and len(va.times) > 0:
+                c_idx = np.clip(np.searchsorted(va.times, va.censoring_times, side="right") - 1, 0, len(arm_vals) - 1)
+                cx_arr, cy_arr = calib.data_to_px(va.censoring_times, arm_vals[c_idx])
+                censor_px = [(float(cx), float(cy)) for cx, cy in zip(cx_arr.tolist(), cy_arr.tolist())]
             h_col = (va.color_hex or "#000000").lstrip("#")
             rgb = (
                 (int(h_col[0:2], 16), int(h_col[2:4], 16), int(h_col[4:6], 16))
@@ -909,10 +1184,11 @@ class KMDigitizePipeline:
                     label=f"Arm {idx + 1}",
                     steps_px=steps_px,
                     times=va.times.copy(),
-                    values=va.survivals.copy(),
+                    values=arm_vals,
                     censor_times=va.censoring_times.copy(),
                     censor_scores=np.ones(len(va.censoring_times), dtype=np.float64),
                     censor_counts=[1] * len(va.censoring_times),
+                    censor_px=censor_px,
                     color_rgb=rgb,
                     prompt_source="vector_pdf",
                 )
@@ -932,10 +1208,23 @@ class KMDigitizePipeline:
             if min_t > 1e-3 and (rt_parsed is None or (rt_parsed.timepoints and rt_parsed.timepoints[0] >= min_t - 1e-3)):
                 start_t = min_t
 
+        layout_res = (
+            Stage1LayoutResult(
+                plot_panel=scaled_panel,
+                x_tick_spines=[(t.px, scaled_panel.y2) for t in scaled_x_ticks],
+                y_tick_spines=[(scaled_panel.x1, t.px) for t in scaled_y_ticks],
+            )
+            if scaled_panel is not None
+            else None
+        )
+
         state = DigitizationState(
             source_path=source_path,
             source_kind="vector_pdf",
             image=img,
+            layout=layout_res,
+            x_ticks_obs=scaled_x_ticks,
+            y_ticks_obs=scaled_y_ticks,
             calibration=calib,
             curve_type=ct,
             start_time=start_t,
@@ -944,11 +1233,14 @@ class KMDigitizePipeline:
             vector_extraction=ext,
             warnings=list(ext.warnings),
         )
-        state.arm_matches = match_arms_to_risk_table(arms, rt_parsed, curve_type=ct, y_scale="proportion", start_time=start_t)
+        state.arm_matches = match_arms_to_risk_table(arms, rt_parsed, curve_type=ct, y_scale=calib.y_scale, start_time=start_t)
+        match_warns: list[str] = []
         for m in state.arm_matches:
             if m.needs_review:
                 state.needs_review = True
-                state.warnings.append(f"Arm {m.arm_id} <-> Risk row match uncertain ({m.match_reason}) — please confirm.")
+                match_warns.append(f"Arm {m.arm_id} <-> Risk row match uncertain ({m.match_reason}) — please confirm.")
+        state._match_warnings = match_warns
+        state.warnings.extend(match_warns)
         return state
 
     def _run_stage2(self, state: DigitizationState) -> None:
@@ -1170,10 +1462,32 @@ class KMDigitizePipeline:
                 tick_vs = [float(o.parsed_value) for o in state.x_ticks_obs if o.parsed_value is not None]
 
             rt_box = state.layout.risk_table_box
+            # Guard against Stage 1 clipping the bottom of tall wrapped multi-line risk tables (e.g. 06_wrapped_rt):
+            # extend search downward up to the next plot_panel (if any) or image bottom.
+            next_panel_y1 = min(
+                (
+                    d.box.y1 - 4.0
+                    for d in state.layout.all_detections
+                    if d.cls_name == "plot_panel" and d.box.y1 > rt_box.y1 + 20.0
+                ),
+                default=float(state.image.height),
+            )
+            eff_rt_box = BBox(
+                x1=float(max(0.0, rt_box.x1 - (14.0 if rt_box.x1 < 35.0 else 4.0))),
+                y1=float(max(0.0, rt_box.y1 - 4.0)),
+                x2=float(min(float(state.image.width), rt_box.x2 + 6.0)),
+                y2=float(max(rt_box.y2, min(float(state.image.height), next_panel_y1))),
+            )
             if len(tick_xs) == len(tick_vs) and tick_vs:
                 parsed_rt: Optional[ParsedRiskTable] = None
                 if has_read_cell and len(tick_xs) >= 2:
-                    rt_tokens = self._read_risk_table_cells(state.image, rt_box, tick_xs, panel.x1)
+                    rt_tokens = self._read_risk_table_cells(
+                        state.image,
+                        eff_rt_box,
+                        tick_xs,
+                        panel.x1,
+                        orig_y2=rt_box.y2,
+                    )
                     if rt_tokens:
                         parsed_rt = parse_risk_table_tokens(
                             rt_tokens,
@@ -1183,7 +1497,7 @@ class KMDigitizePipeline:
                         )
                 # Fall back to standard DBNet read_crop whenever cell segmentation yielded 0 numeric rows
                 if parsed_rt is None or not parsed_rt.n_risk_matrix:
-                    rt_tokens_fb = self.ocr.read_crop(state.image, rt_box)
+                    rt_tokens_fb = self.ocr.read_crop(state.image, eff_rt_box)
                     parsed_rt = parse_risk_table_tokens(
                         rt_tokens_fb,
                         tick_x_positions=tick_xs,
@@ -1201,6 +1515,7 @@ class KMDigitizePipeline:
         rt_box: BBox,
         tick_xs: list[float],
         panel_left_x: float,
+        orig_y2: Optional[float] = None,
     ) -> list[OCRToken]:
         """Segment risk table into horizontal text rows via 1D ink projection and OCR each (row, col) cell."""
         dx = float(np.median(np.diff(sorted(tick_xs)))) if len(tick_xs) >= 2 else 80.0
@@ -1231,7 +1546,7 @@ class KMDigitizePipeline:
         text_row_mask = (row_frac > 0.012) & (row_frac < 0.60)
 
         # Find contiguous vertical text bands (rows), merging only 1px intra-glyph breaks so tight 4-row tables stay split!
-        bands: list[tuple[int, int]] = []
+        raw_bands: list[tuple[int, int]] = []
         in_band = False
         b_start = 0
         for r_i, flag in enumerate(text_row_mask.tolist()):
@@ -1241,31 +1556,68 @@ class KMDigitizePipeline:
             elif not flag and in_band:
                 in_band = False
                 if r_i - b_start >= 5:
-                    if bands and b_start - bands[-1][1] <= 1:
-                        bands[-1] = (bands[-1][0], r_i)
+                    if raw_bands and b_start - raw_bands[-1][1] <= 1:
+                        raw_bands[-1] = (raw_bands[-1][0], r_i)
                     else:
-                        bands.append((b_start, r_i))
+                        raw_bands.append((b_start, r_i))
         if in_band and len(text_row_mask) - b_start >= 5:
-            bands.append((b_start, len(text_row_mask)))
+            raw_bands.append((b_start, len(text_row_mask)))
 
-        if not bands:
+        if not raw_bands:
             return []
 
-        tokens: list[OCRToken] = []
+        # Prune any distant page-caption/footer bands far below the original Stage 1 rt_box.y2
+        med_bh = float(np.median([r1 - r0 for r0, r1 in raw_bands]))
+        max_row_gap = max(120.0, 8.0 * med_bh)
+        bands: list[tuple[int, int]] = [raw_bands[0]]
+        for r0, r1 in raw_bands[1:]:
+            prev_r1 = bands[-1][1]
+            if orig_y2 is not None and (y1 + r0) > orig_y2 + 6.0 and (r0 - prev_r1) > max_row_gap:
+                break
+            bands.append((r0, r1))
 
-        for r0, r1 in bands:
+        tokens: list[OCRToken] = []
+        lbl_x2 = min(panel_left_x - 4.0, tick_xs[0] - 0.35 * dx)
+        lbl_c1 = max(0, int(np.floor(lbl_x2)) - x1)
+
+        # Preserve any table header sitting above the first numeric band (needed for '(Censored)' vs '(Events)' aux_kind!)
+        if bands[0][0] >= 8:
+            hdr_box = BBox(x1=float(x1), y1=float(y1), x2=float(x2), y2=float(y1 + bands[0][0]))
+            hdr_toks = self.ocr.read_crop(img, hdr_box)
+            if hdr_toks:
+                tokens.extend(hdr_toks)
+
+        for b_idx, (r0, r1) in enumerate(bands):
             ry1 = float(y1 + max(0, r0 - 2))
             ry2 = float(y1 + min(y2 - y1, r1 + 2))
             if ry2 - ry1 < 4.0:
                 continue
 
-            # 1. Left-margin arm label cell (if present to the left of first tick column)
-            lbl_x2 = min(panel_left_x - 4.0, tick_xs[0] - 0.35 * dx)
+            # 1. Left-margin arm label cell (handles both single-line AND multi-line wrapped labels below the row!)
             if lbl_x2 - x1 >= 14.0:
-                lbox = BBox(x1=float(x1), y1=ry1, x2=float(lbl_x2), y2=ry2)
-                ltxt, lconf = self.ocr.read_cell(img, lbox)  # type: ignore[attr-defined]
-                if ltxt:
-                    tokens.append(OCRToken(text=ltxt, box=lbox, confidence=lconf))
+                next_r0 = bands[b_idx + 1][0] if (b_idx + 1 < len(bands)) else (y2 - y1)
+                wrap_end_rel = min(next_r0 - 2, r1 + int(max(115.0, 7.5 * (r1 - r0))), y2 - y1)
+                has_wrapped_below = False
+                if lbl_c1 >= 10 and wrap_end_rel > r1 + 5:
+                    below_ink = ink_no_vlines[r1 + 4 : wrap_end_rel, :lbl_c1]
+                    if below_ink.size > 0 and int(np.sum(below_ink.mean(axis=1) > 0.02)) >= 4:
+                        has_wrapped_below = True
+
+                if has_wrapped_below:
+                    wbox = BBox(x1=float(x1), y1=ry1, x2=float(lbl_x2), y2=float(y1 + wrap_end_rel))
+                    wtoks = self.ocr.read_crop(img, wbox)
+                    if wtoks:
+                        tokens.extend(wtoks)
+                    else:
+                        lbox = BBox(x1=float(x1), y1=ry1, x2=float(lbl_x2), y2=ry2)
+                        ltxt, lconf = self.ocr.read_cell(img, lbox)  # type: ignore[attr-defined]
+                        if ltxt:
+                            tokens.append(OCRToken(text=ltxt, box=lbox, confidence=lconf))
+                else:
+                    lbox = BBox(x1=float(x1), y1=ry1, x2=float(lbl_x2), y2=ry2)
+                    ltxt, lconf = self.ocr.read_cell(img, lbox)  # type: ignore[attr-defined]
+                    if ltxt:
+                        tokens.append(OCRToken(text=ltxt, box=lbox, confidence=lconf))
 
             # 2. Each x-tick column cell (strict bounds check prevents BBox ValidationError on clipped edges)
             for tx in tick_xs:
@@ -1456,13 +1808,17 @@ class KMDigitizePipeline:
                 inst_embed=p1_out["inst_embed"],
                 n_arms_hint=n_arms_hint,
             )
-            for k, seed_xy in enumerate(seeds):
-                out = self.stage3.run(panel_rgb, swatch_rgb=None, seed_xy=seed_xy)
+            if len(seeds) > 1 and hasattr(self.stage3, "run_batch"):
+                seed_outs = self.stage3.run_batch(panel_rgb, [(None, s_xy) for s_xy in seeds])  # type: ignore[attr-defined]
+            else:
+                seed_outs = [self.stage3.run(panel_rgb, swatch_rgb=None, seed_xy=s_xy) for s_xy in seeds]
+            for k, (seed_xy, out) in enumerate(zip(seeds, seed_outs)):
                 raw_outputs.append((out, f"Arm {k + 1}", (30, 90, 180), "pass1_seed", None, seed_xy))
 
         # Swatch fallback (or explicit swatch_first mode) when Pass-1 found 0 seeds and swatches exist
         if not raw_outputs and swatches:
             sw_labels = _extract_legend_labels_for_swatches(swatches, legend_tokens)
+            sw_crops: list[tuple[BBox, str, np.ndarray, tuple[int, int, int]]] = []
             for sb, lbl in zip(swatches, sw_labels):
                 sx1, sy1 = max(0, int(np.floor(sb.x1))), max(0, int(np.floor(sb.y1)))
                 sx2, sy2 = min(state.image.width, max(sx1 + 2, int(np.ceil(sb.x2)))), min(
@@ -1470,7 +1826,12 @@ class KMDigitizePipeline:
                 )
                 sw_arr = np.asarray(state.image.crop((sx1, sy1, sx2, sy2)).convert("RGB"), dtype=np.uint8)
                 dom_col = _sample_dominant_color(sw_arr)
-                out = self.stage3.run(panel_rgb, swatch_rgb=sw_arr, seed_xy=None)
+                sw_crops.append((sb, lbl, sw_arr, dom_col))
+            if len(sw_crops) > 1 and hasattr(self.stage3, "run_batch"):
+                sw_outs = self.stage3.run_batch(panel_rgb, [(item[2], None) for item in sw_crops])  # type: ignore[attr-defined]
+            else:
+                sw_outs = [self.stage3.run(panel_rgb, swatch_rgb=item[2], seed_xy=None) for item in sw_crops]
+            for (sb, lbl, _sw_arr, dom_col), out in zip(sw_crops, sw_outs):
                 raw_outputs.append((out, lbl, dom_col, "swatch", sb, None))
 
         if not raw_outputs:
@@ -1528,6 +1889,18 @@ class KMDigitizePipeline:
         if swatches and any(a.prompt_source == "pass1_seed" for a in arms):
             _match_traced_arms_to_legend(arms, state.image, swatches, legend_tokens)
 
+        # Fallback for swatch-free direct floating labels (NEJM / Lancet / NICE CheckMate-816, AZD1222)
+        if any(re.fullmatch(r"Arm \d+", a.label or "") for a in arms):
+            _match_traced_arms_to_floating_labels(
+                arms,
+                state.image,
+                panel=state.layout.plot_panel,
+                ocr=self.ocr,
+                legend_box=state.layout.legend_box,
+                inset_boxes=state.layout.inset_boxes,
+                risk_table=state.risk_table,
+            )
+
         for arm in arms:
             if arm.uncertainty_fraction > 0.15:
                 state.needs_review = True
@@ -1543,12 +1916,129 @@ class KMDigitizePipeline:
             y_scale=state.calibration.y_scale,
             start_time=state.start_time,
         )
+        match_warns: list[str] = []
         for m in state.arm_matches:
             if m.needs_review:
                 state.needs_review = True
-                state.warnings.append(
+                match_warns.append(
                     f"Low-confidence arm-to-risk-row match for '{m.arm_label}' -> '{m.risk_row_label}' ({m.match_reason}) — please confirm."
                 )
+        state._match_warnings = match_warns
+        state.warnings.extend(match_warns)
+
+    def _refresh_needs_review(self, state: DigitizationState, skipped_ipd_arms: Sequence[str] = ()) -> None:
+        """Re-evaluate ``state.needs_review`` cleanly from current calibration, matches, curves, and IPD fit."""
+        cal_bad = state.calibration is None or (
+            state.calibration.x_residual_px > 3.0 or state.calibration.y_residual_px > 3.0
+        )
+        uncertain_arms = any(
+            a.uncertainty_fraction > 0.15 and a.prompt_source not in ("user_patch", "user_click")
+            for a in state.extracted_arms
+        )
+        uncertain_matches = any(m.needs_review for m in state.arm_matches)
+        high_ipd_mae = any(r.km_mae > 0.03 for r in state.arm_results_constrained)
+        state.needs_review = bool(
+            cal_bad
+            or len(state.extracted_arms) == 0
+            or uncertain_arms
+            or uncertain_matches
+            or bool(skipped_ipd_arms)
+            or high_ipd_mae
+        )
+
+    def recompute_summaries_only(
+        self,
+        state: DigitizationState,
+        landmark_times: Optional[list[float]] = None,
+        ref_arm_id: Optional[int] = None,
+    ) -> None:
+        """Recompute direct curve summaries, IPD arm summaries, and pairwise HRs in milliseconds without re-running Stage 4 IPD."""
+        state.direct_curve_summaries = []
+        state.arm_summaries = []
+        state.pairwise_comparisons = []
+        state.ensemble_pairwise_hrs = []
+
+        if not state.extracted_arms or state.calibration is None:
+            return
+
+        y_scale = state.calibration.y_scale
+        match_by_arm = {m.arm_id: m for m in state.arm_matches}
+        valid_max_ts = [float(np.max(a.times)) for a in state.extracted_arms if len(a.times) > 0]
+        shared_curve_tau = min(valid_max_ts) if valid_max_ts else state.start_time
+        eff_landmarks = (
+            list(landmark_times)
+            if landmark_times
+            else _choose_shared_default_landmarks(
+                state.start_time,
+                shared_curve_tau,
+                risk_timepoints=state.risk_table.timepoints if state.risk_table else None,
+            )
+        )
+        for arm in state.extracted_arms:
+            if len(arm.times) < 2:
+                continue
+            m = match_by_arm.get(arm.arm_id)
+            lbl = m.arm_label if m is not None else arm.label
+            arm_copy = ExtractedArm(
+                arm_id=arm.arm_id,
+                label=lbl,
+                steps_px=arm.steps_px,
+                times=arm.times,
+                values=arm.values,
+            )
+            state.direct_curve_summaries.append(
+                compute_direct_curve_summary(
+                    arm_copy,
+                    curve_type=state.curve_type,
+                    y_scale=y_scale,
+                    start_time=state.start_time,
+                    landmark_times=eff_landmarks,
+                    rmst_tau=shared_curve_tau,
+                )
+            )
+
+        if state.ipd_constrained is not None and not state.ipd_constrained.empty:
+            avail_ids = sorted(int(v) for v in state.ipd_constrained["arm_id"].unique())
+            if ref_arm_id is not None and int(ref_arm_id) in avail_ids:
+                ref_id = int(ref_arm_id)
+            else:
+                ev_counts = state.ipd_constrained.groupby("arm_id")["status"].sum().to_dict()
+                non_zero = [aid for aid in avail_ids if int(ev_counts.get(aid, 0)) > 0]
+                ref_id = non_zero[0] if non_zero else avail_ids[0]
+            state.arm_summaries, state.pairwise_comparisons = compute_study_summary(
+                state.ipd_constrained,
+                landmark_times=eff_landmarks,
+                ref_arm_id=ref_id,
+                start_time=state.start_time,
+            )
+            if state.ensemble_results:
+                for ens in state.ensemble_results.values():
+                    if ens.members and eff_landmarks:
+                        lm_c: dict[float, list[float]] = {float(lt): [] for lt in eff_landmarks}
+                        for mem in ens.members:
+                            st_m = compute_arm_summary(
+                                mem.ipd,
+                                landmark_times=eff_landmarks,
+                                rmst_tau=shared_curve_tau,
+                                start_time=state.start_time,
+                            )
+                            for lt, (sv, _, _) in st_m.landmarks.items():
+                                lm_c[lt].append(sv)
+                        ens.landmark_intervals = {
+                            lt: (
+                                float(np.percentile(vs, 5)),
+                                float(np.percentile(vs, 50)),
+                                float(np.percentile(vs, 95)),
+                            )
+                            for lt, vs in lm_c.items()
+                            if vs
+                        }
+                if ref_id in state.ensemble_results:
+                    state.ensemble_pairwise_hrs = [
+                        compute_ensemble_pairwise_hr(state.ensemble_results[ref_id], state.ensemble_results[cid])
+                        for cid in avail_ids
+                        if cid != ref_id and cid in state.ensemble_results
+                    ]
 
     def run_stage4(
         self,
@@ -1560,19 +2050,27 @@ class KMDigitizePipeline:
         ref_arm_id: Optional[int] = None,
     ) -> None:
         """Run Stage 4 IPD reconstruction & summary stats on current state (re-runnable in <1s after edits!)."""
+        # Strip prior Stage 4 warnings cleanly so repeated edits never accumulate duplicates
+        if state._stage4_warnings:
+            prior_s4 = set(state._stage4_warnings)
+            state.warnings = [w for w in state.warnings if w not in prior_s4]
+            state._stage4_warnings = []
+
         state.direct_curve_summaries = []
         state.arm_results_constrained = []
         state.arm_results_guyot = []
         state.ensemble_results = {}
+        state.ensemble_pairwise_hrs = []
         state.arm_summaries = []
         state.pairwise_comparisons = []
         state.ipd_constrained = None
         state.ipd_guyot = None
 
         if not state.extracted_arms or state.calibration is None:
+            self._refresh_needs_review(state)
             return
 
-        y_scale = "proportion" if state.source_kind == "vector_pdf" else state.calibration.y_scale
+        y_scale = state.calibration.y_scale
         match_by_arm = {m.arm_id: m for m in state.arm_matches}
 
         # Always compute direct curve summaries (median, landmarks, RMST) on a SINGLE shared landmark grid!
@@ -1614,6 +2112,7 @@ class KMDigitizePipeline:
         c_dfs: list[pd.DataFrame] = []
         g_dfs: list[pd.DataFrame] = []
         skipped_ipd_arms: list[str] = []
+        new_s4_warnings: list[str] = []
 
         for arm in state.extracted_arms:
             if len(arm.times) < 2:
@@ -1624,13 +2123,19 @@ class KMDigitizePipeline:
             r_times: Optional[list[float]] = None
             n_risk_row: Optional[list[Optional[int]]] = None
             aux_row: Optional[list[Optional[int]]] = None
+            aux_kind_use: Optional[Literal["cumevents", "cumcensor"]] = None
             iv_row: Optional[list[Optional[int]]] = None
             if m is not None and m.risk_row_idx is not None and state.risk_table is not None:
                 ri = m.risk_row_idx
                 r_times = state.risk_table.timepoints
                 n_risk_row = state.risk_table.n_risk_matrix[ri]
-                if state.risk_table.aux_matrix is not None and ri < len(state.risk_table.aux_matrix):
+                if (
+                    state.risk_table.aux_matrix is not None
+                    and state.risk_table.aux_kind is not None
+                    and ri < len(state.risk_table.aux_matrix)
+                ):
                     aux_row = state.risk_table.aux_matrix[ri]
+                    aux_kind_use = state.risk_table.aux_kind
                 if state.risk_table.interval_events_matrix is not None and ri < len(state.risk_table.interval_events_matrix):
                     iv_row = state.risk_table.interval_events_matrix[ri]
 
@@ -1644,20 +2149,23 @@ class KMDigitizePipeline:
                 continue
 
             if not has_valid_rt and n_hint is not None:
-                state.warnings.append(
+                new_s4_warnings.append(
                     f"Arm '{lbl}': reconstructed IPD from starting N={n_hint} only (no risk table — censoring inferred from ticks/uniform)."
                 )
+
+            use_ct = arm.censor_times if (state.use_censoring_ticks and len(arm.censor_times) > 0) else None
+            use_cs = arm.censor_scores if (state.use_censoring_ticks and len(arm.censor_scores) > 0) else None
 
             c_res = reconstruct_ipd_constrained(
                 times=arm.times,
                 survival=arm.values,
                 risk_times=r_times if has_valid_rt else None,
                 n_risk=n_risk_row if has_valid_rt else None,
-                censor_times=arm.censor_times if len(arm.censor_times) > 0 else None,
-                censor_scores=arm.censor_scores if len(arm.censor_scores) > 0 else None,
+                censor_times=use_ct,
+                censor_scores=use_cs,
                 interval_events=iv_row,
                 aux_counts=aux_row,
-                aux_kind="cumevents" if aux_row is not None else None,
+                aux_kind=aux_kind_use,
                 n_init_fallback=n_hint,
                 arm_id=arm.arm_id,
                 arm_label=lbl,
@@ -1674,11 +2182,11 @@ class KMDigitizePipeline:
                     survival=arm.values,
                     risk_times=r_times if has_valid_rt else None,
                     n_risk=n_risk_row if has_valid_rt else None,
-                    censor_times=arm.censor_times if len(arm.censor_times) > 0 else None,
-                    censor_scores=arm.censor_scores if len(arm.censor_scores) > 0 else None,
+                    censor_times=use_ct,
+                    censor_scores=use_cs,
                     interval_events=iv_row,
                     aux_counts=aux_row,
-                    aux_kind="cumevents" if aux_row is not None else None,
+                    aux_kind=aux_kind_use,
                     n_init_fallback=n_hint,
                     arm_id=arm.arm_id,
                     arm_label=lbl,
@@ -1686,7 +2194,7 @@ class KMDigitizePipeline:
                     y_scale=y_scale,
                     start_time=state.start_time,
                     n_samples=ensemble_samples,
-                    landmark_times=landmark_times,
+                    landmark_times=eff_landmarks,
                     rmst_tau=shared_curve_tau,
                 )
                 state.ensemble_results[arm.arm_id] = ens
@@ -1705,7 +2213,7 @@ class KMDigitizePipeline:
                     survival=arm.values,
                     risk_times=g_rt,
                     n_risk=g_nr,
-                    censor_times=arm.censor_times if len(arm.censor_times) > 0 else None,
+                    censor_times=use_ct,
                     n_init_fallback=n_hint,
                     arm_id=arm.arm_id,
                     arm_label=lbl,
@@ -1717,11 +2225,15 @@ class KMDigitizePipeline:
                 g_dfs.append(g_res.ipd)
 
         if skipped_ipd_arms:
-            state.needs_review = True
-            state.warnings.append(
+            new_s4_warnings.append(
                 f"Skipped IPD reconstruction for arm(s) {skipped_ipd_arms}: neither risk table nor starting N found. "
                 "Digitized curves & direct summaries are available; enter N per arm to run Stage 4 IPD."
             )
+
+        state._stage4_warnings = new_s4_warnings
+        for w in new_s4_warnings:
+            if w not in state.warnings:
+                state.warnings.append(w)
 
         if c_dfs:
             state.ipd_constrained = pd.concat(c_dfs, ignore_index=True)
@@ -1739,8 +2251,16 @@ class KMDigitizePipeline:
                 ref_arm_id=ref_id,
                 start_time=state.start_time,
             )
+            if state.ensemble_results and ref_id in state.ensemble_results:
+                state.ensemble_pairwise_hrs = [
+                    compute_ensemble_pairwise_hr(state.ensemble_results[ref_id], state.ensemble_results[cid])
+                    for cid in avail_ids
+                    if cid != ref_id and cid in state.ensemble_results
+                ]
         if g_dfs:
             state.ipd_guyot = pd.concat(g_dfs, ignore_index=True)
+
+        self._refresh_needs_review(state, skipped_ipd_arms=skipped_ipd_arms)
 
     def recompute_from_edits(
         self,
@@ -1753,6 +2273,7 @@ class KMDigitizePipeline:
         n_init_overrides: Optional[dict[int, int]] = None,
         curve_type: Optional[Literal["survival", "cuminc"]] = None,
         start_time: Optional[float] = None,
+        use_censoring_ticks: Optional[bool] = None,
         add_seed_click_px: Optional[tuple[float, float]] = None,
         fix_arm_id: Optional[int] = None,
         guide_pins_px: Optional[Sequence[tuple[float, float]]] = None,
@@ -1782,6 +2303,8 @@ class KMDigitizePipeline:
             recalibrated = True
         if recalibrated:
             state.calibration = calibrate_axes(state.x_ticks_obs, state.y_ticks_obs)
+            if state.calibration.x_residual_px <= 2.5 and state.calibration.y_residual_px <= 2.5:
+                state.warnings = [w for w in state.warnings if "calibrat" not in w.lower()]
             # Re-project all existing pixel curves through the updated calibration cleanly
             for arm in state.extracted_arms:
                 if arm.steps_px:
@@ -1798,8 +2321,40 @@ class KMDigitizePipeline:
                         exp_t.extend([tv] * max(1, int(cnt)))
                     arm.censor_times = np.asarray(exp_t, dtype=np.float64)
 
+        curve_type_changed = curve_type is not None and curve_type != state.curve_type
         if curve_type is not None:
             state.curve_type = curve_type
+        if use_censoring_ticks is not None:
+            state.use_censoring_ticks = bool(use_censoring_ticks)
+        if curve_type_changed and state.calibration is not None:
+            # Re-decode any cached Stage 3 curves under the new monotonicity direction (survival vs cuminc)!
+            panel_box_ct = state.layout.plot_panel if state.layout is not None else None
+            if panel_box_ct is not None:
+                panel_rgb_ct, crop_x0_ct, crop_y0_ct = crop_panel_for_stage3(state.image, panel_box_ct)
+            else:
+                panel_rgb_ct = np.asarray(state.image.convert("RGB"), dtype=np.uint8)
+                crop_x0_ct, crop_y0_ct = 0, 0
+            for idx_a, arm in enumerate(state.extracted_arms):
+                if arm.stage3_raw is not None:
+                    raw_use = dict(arm.stage3_raw)
+                    if "censor_hm_prob" not in raw_use:
+                        raw_use["censor_hm_prob"] = np.zeros_like(raw_use["col_y_prob"], dtype=np.float32)
+                    redec = self._decode_stage3_output(
+                        out=raw_use,
+                        panel_rgb=panel_rgb_ct,
+                        crop_x0=crop_x0_ct,
+                        crop_y0=crop_y0_ct,
+                        calib=state.calibration,
+                        curve_type=state.curve_type,
+                        arm_id=arm.arm_id,
+                        label=arm.label,
+                        color_rgb=arm.color_rgb,
+                        prompt_source=arm.prompt_source,
+                        swatch_box=arm.swatch_box,
+                        seed_xy=arm.seed_xy_panel,
+                    )
+                    redec.n_init_hint = arm.n_init_hint
+                    state.extracted_arms[idx_a] = redec
         if start_time is not None:
             state.start_time = float(start_time)
         if risk_table is not None:
@@ -1948,10 +2503,9 @@ class KMDigitizePipeline:
             or fixed_existing_arm
             or arm_labels is not None
             or dropped_any
+            or curve_type_changed
         ):
-            y_scale = "proportion" if state.source_kind == "vector_pdf" else (
-                state.calibration.y_scale if state.calibration is not None else "proportion"
-            )
+            y_scale = state.calibration.y_scale if state.calibration is not None else "proportion"
             # When fixing an existing arm in place, preserve its prior risk-table row assignment unless explicitly remapped!
             eff_manual_map = arm_to_risk_row
             if eff_manual_map is None and fixed_existing_arm and risk_table is None and existing_row_map:
@@ -1964,6 +2518,18 @@ class KMDigitizePipeline:
                 start_time=state.start_time,
                 manual_mapping=eff_manual_map,
             )
+            if state._match_warnings:
+                prior_mw = set(state._match_warnings)
+                state.warnings = [w for w in state.warnings if w not in prior_mw]
+            new_mw = [
+                f"Low-confidence arm-to-risk-row match for '{m.arm_label}' -> '{m.risk_row_label}' ({m.match_reason}) — please confirm."
+                for m in state.arm_matches
+                if m.needs_review
+            ]
+            state._match_warnings = new_mw
+            for w in new_mw:
+                if w not in state.warnings:
+                    state.warnings.append(w)
 
         self.run_stage4(
             state,
@@ -2030,7 +2596,7 @@ def render_qc_overlay(
 
     # Overlay Reconstructed IPD Kaplan-Meier curves in matching arm colours with distinct dashed/dash-dot styles!
     if show_reconstructed and state.calibration is not None and state.arm_results_constrained:
-        y_scale = "proportion" if state.source_kind == "vector_pdf" else state.calibration.y_scale
+        y_scale = state.calibration.y_scale
         for idx, res in enumerate(state.arm_results_constrained):
             km = fit_kaplan_meier(res.ipd["time"].to_numpy(), res.ipd["status"].to_numpy(), start_time=state.start_time)
             kt = km["times"]
@@ -2107,7 +2673,10 @@ def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, P
         written["ipd_guyot_csv"] = ipd_g_path
 
     # 3. Summary stats (arms CSV, pairwise CSV, full structured JSON)
-    arm_rows = []
+    is_cuminc = state.curve_type == "cuminc"
+    lm_prefix = "F" if is_cuminc else "S"
+    arm_rows: list[dict[str, object]] = []
+    arm_json_rows: list[dict[str, object]] = []
     for st in state.arm_summaries:
         row: dict[str, object] = {
             "arm_id": st.arm_id,
@@ -2121,6 +2690,16 @@ def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, P
             "rmst": st.rmst,
             "rmst_tau": st.rmst_tau,
         }
+        lm_json: dict[str, dict[str, float]] = {}
+        for lt, (sv, ci_lo, ci_hi) in sorted(st.landmarks.items()):
+            val_out = (1.0 - sv) if is_cuminc else sv
+            lo_out = (1.0 - ci_hi) if is_cuminc else ci_lo
+            hi_out = (1.0 - ci_lo) if is_cuminc else ci_hi
+            row[f"landmark_{lm_prefix}_{lt:g}"] = val_out
+            row[f"landmark_{lm_prefix}_{lt:g}_ci_lower"] = lo_out
+            row[f"landmark_{lm_prefix}_{lt:g}_ci_upper"] = hi_out
+            lm_json[f"{lt:g}"] = {"estimate": val_out, "ci_lower": lo_out, "ci_upper": hi_out}
+
         ens = state.ensemble_results.get(st.arm_id)
         if ens is not None:
             row["ens_median_p05"] = ens.median_p05
@@ -2130,13 +2709,29 @@ def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, P
             row["ens_rmst_p50"] = ens.rmst_p50
             row["ens_rmst_p95"] = ens.rmst_p95
         arm_rows.append(row)
+        jrow = dict(row)
+        jrow["landmarks"] = lm_json
+        if ens is not None and ens.landmark_intervals:
+            jrow["ens_landmark_intervals"] = {
+                f"{lt:g}": {
+                    "p05": (1.0 - p95) if is_cuminc else p05,
+                    "p50": (1.0 - p50) if is_cuminc else p50,
+                    "p95": (1.0 - p05) if is_cuminc else p95,
+                }
+                for lt, (p05, p50, p95) in sorted(ens.landmark_intervals.items())
+            }
+        arm_json_rows.append(jrow)
     if arm_rows:
         arms_csv = out / "summary_arms.csv"
         pd.DataFrame(arm_rows).to_csv(arms_csv, index=False)
         written["summary_arms_csv"] = arms_csv
 
-    pw_rows = [
-        {
+    ens_hr_by_pair = {
+        (e.ref_arm_label, e.comp_arm_label): e for e in state.ensemble_pairwise_hrs
+    }
+    pw_rows: list[dict[str, object]] = []
+    for c in state.pairwise_comparisons:
+        prow: dict[str, object] = {
             "ref_arm_id": c.ref_arm_id,
             "ref_arm_label": c.ref_arm_label,
             "comp_arm_id": c.comp_arm_id,
@@ -2149,8 +2744,13 @@ def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, P
             "logrank_chi2": c.logrank_chi2,
             "logrank_p_value": c.logrank_p_value,
         }
-        for c in state.pairwise_comparisons
-    ]
+        ehr = ens_hr_by_pair.get((c.ref_arm_label, c.comp_arm_label))
+        if ehr is not None:
+            prow["ens_hr_p05"] = ehr.hr_p05
+            prow["ens_hr_p50"] = ehr.hr_p50
+            prow["ens_hr_p95"] = ehr.hr_p95
+            prow["ens_log_hr_std"] = ehr.log_hr_std
+        pw_rows.append(prow)
     if pw_rows:
         pw_csv = out / "summary_pairwise.csv"
         pd.DataFrame(pw_rows).to_csv(pw_csv, index=False)
@@ -2194,12 +2794,25 @@ def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, P
                 "median": ds.median,
                 "rmst": ds.rmst,
                 "rmst_tau": ds.rmst_tau,
-                "landmarks": {str(k): v for k, v in ds.landmarks.items()},
+                "landmarks": {
+                    f"{k:g}": ((1.0 - v) if is_cuminc else v) for k, v in ds.landmarks.items()
+                },
             }
             for ds in state.direct_curve_summaries
         ],
-        "arm_summaries": arm_rows,
+        "arm_summaries": arm_json_rows,
         "pairwise_comparisons": pw_rows,
+        "ensemble_pairwise_hrs": [
+            {
+                "ref_arm_label": e.ref_arm_label,
+                "comp_arm_label": e.comp_arm_label,
+                "hr_p05": e.hr_p05,
+                "hr_p50": e.hr_p50,
+                "hr_p95": e.hr_p95,
+                "log_hr_std": e.log_hr_std,
+            }
+            for e in state.ensemble_pairwise_hrs
+        ],
     }
     summary_json = out / "summary.json"
     summary_json.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")

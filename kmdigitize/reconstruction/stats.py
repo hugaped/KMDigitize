@@ -136,25 +136,54 @@ def logrank_test_two_arms(
     t2: np.ndarray,
     e2: np.ndarray,
 ) -> tuple[float, float]:
-    """Exact Mantel-Haenszel two-sample log-rank test (returns chi2, two-sided p-value)."""
-    t_all = np.concatenate([t1, t2])
-    e_all = np.concatenate([e1, e2])
-    event_times = np.unique(t_all[e_all == 1])
+    """Exact Mantel-Haenszel two-sample log-rank test in O(N log N) (returns chi2, two-sided p-value)."""
+    t1_arr = np.asarray(t1, dtype=np.float64)
+    e1_arr = (np.asarray(e1, dtype=np.int32) == 1).astype(np.int64)
+    t2_arr = np.asarray(t2, dtype=np.float64)
+    e2_arr = (np.asarray(e2, dtype=np.int32) == 1).astype(np.int64)
 
-    O1_minus_E1 = 0.0
-    V1 = 0.0
-    for t in event_times:
-        n1 = float(np.sum(t1 >= t))
-        n2 = float(np.sum(t2 >= t))
-        n = n1 + n2
-        if n <= 1.0:
-            continue
-        d1 = float(np.sum((t1 == t) & (e1 == 1)))
-        d2 = float(np.sum((t2 == t) & (e2 == 1)))
-        d = d1 + d2
-        e1_exp = d * (n1 / n)
-        O1_minus_E1 += d1 - e1_exp
-        V1 += (n1 * n2 * d * (n - d)) / (n * n * (n - 1.0))
+    if len(t1_arr) == 0 or len(t2_arr) == 0:
+        return 0.0, 1.0
+
+    t_all = np.concatenate([t1_arr, t2_arr])
+    e_all = np.concatenate([e1_arr, e2_arr])
+    g1 = np.concatenate([np.ones(len(t1_arr), dtype=np.int64), np.zeros(len(t2_arr), dtype=np.int64)])
+    g2 = 1 - g1
+
+    order = np.argsort(t_all, kind="mergesort")
+    t_s = t_all[order]
+    e_s = e_all[order]
+    g1_s = g1[order]
+    g2_s = g2[order]
+
+    event_times = np.unique(t_s[e_s == 1])
+    if len(event_times) == 0:
+        return 0.0, 1.0
+
+    idx_l = np.searchsorted(t_s, event_times, side="left")
+    idx_r = np.searchsorted(t_s, event_times, side="right")
+
+    pref_g1 = np.concatenate(([0], np.cumsum(g1_s)))
+    pref_g2 = np.concatenate(([0], np.cumsum(g2_s)))
+    pref_e1 = np.concatenate(([0], np.cumsum(e_s * g1_s)))
+    pref_e2 = np.concatenate(([0], np.cumsum(e_s * g2_s)))
+
+    n1 = (pref_g1[-1] - pref_g1[idx_l]).astype(np.float64)
+    n2 = (pref_g2[-1] - pref_g2[idx_l]).astype(np.float64)
+    n = n1 + n2
+    valid = n > 1.0
+    if not np.any(valid):
+        return 0.0, 1.0
+
+    d1 = (pref_e1[idx_r] - pref_e1[idx_l]).astype(np.float64)[valid]
+    d2 = (pref_e2[idx_r] - pref_e2[idx_l]).astype(np.float64)[valid]
+    n1_v = n1[valid]
+    n2_v = n2[valid]
+    n_v = n[valid]
+    d_v = d1 + d2
+
+    O1_minus_E1 = float(np.sum(d1 - d_v * (n1_v / n_v)))
+    V1 = float(np.sum((n1_v * n2_v * d_v * (n_v - d_v)) / (n_v * n_v * (n_v - 1.0))))
 
     if V1 <= 1e-12:
         return 0.0, 1.0
@@ -171,13 +200,21 @@ def cox_ph_two_arms(
     max_iter: int = 30,
     ties: Literal["efron", "breslow"] = "efron",
 ) -> tuple[float, float, float, float]:
-    """Two-arm Cox PH Hazard Ratio (comp vs ref) via Efron (default) or Breslow partial likelihood.
+    """Two-arm Cox PH Hazard Ratio (comp vs ref) in O(N log N) via Efron (default) or Breslow partial likelihood.
 
     Returns (HR, ci_lower, ci_upper, wald_p_value).
     """
-    times = np.concatenate([t_ref, t_comp]).astype(np.float64)
-    events = np.concatenate([e_ref, e_comp]).astype(np.int32)
-    x = np.concatenate([np.zeros(len(t_ref)), np.ones(len(t_comp))]).astype(np.float64)
+    t0 = np.asarray(t_ref, dtype=np.float64)
+    ev0_in = (np.asarray(e_ref, dtype=np.int32) == 1).astype(np.int64)
+    t1 = np.asarray(t_comp, dtype=np.float64)
+    ev1_in = (np.asarray(e_comp, dtype=np.int32) == 1).astype(np.int64)
+
+    if len(t0) == 0 or len(t1) == 0:
+        return 1.0, float("nan"), float("nan"), 1.0
+
+    times = np.concatenate([t0, t1])
+    events = np.concatenate([ev0_in, ev1_in])
+    x = np.concatenate([np.zeros(len(t0), dtype=np.int64), np.ones(len(t1), dtype=np.int64)])
 
     order = np.argsort(times, kind="mergesort")
     times = times[order]
@@ -188,48 +225,60 @@ def cox_ph_two_arms(
     if len(event_times) == 0:
         return 1.0, float("nan"), float("nan"), 1.0
 
+    # Precompute per-event-time risk counts & event counts once in O(N log N)
+    idx_l = np.searchsorted(times, event_times, side="left")
+    idx_r = np.searchsorted(times, event_times, side="right")
+
+    pref_x1 = np.concatenate(([0], np.cumsum(x)))
+    pref_x0 = np.concatenate(([0], np.cumsum(1 - x)))
+    pref_ev1 = np.concatenate(([0], np.cumsum(events * x)))
+    pref_ev0 = np.concatenate(([0], np.cumsum(events * (1 - x))))
+
+    n0 = (pref_x0[-1] - pref_x0[idx_l]).astype(np.float64)
+    n1 = (pref_x1[-1] - pref_x1[idx_l]).astype(np.float64)
+    d0_cnt = (pref_ev0[idx_r] - pref_ev0[idx_l]).astype(np.float64)
+    d1_cnt = (pref_ev1[idx_r] - pref_ev1[idx_l]).astype(np.float64)
+    d_tot = d0_cnt + d1_cnt
+    sum_ev1 = float(np.sum(d1_cnt))
+
+    tied_idx = np.where(d_tot > 1.5)[0] if ties == "efron" else np.array([], dtype=np.int64)
+    single_mask = d_tot <= 1.5 if ties == "efron" else np.ones(len(d_tot), dtype=bool)
+    n0_s, n1_s, d_s = n0[single_mask], n1[single_mask], d_tot[single_mask]
+
     beta = 0.0
     info = 1.0
     for _ in range(max_iter):
-        exp_bx = np.exp(np.clip(beta * x, -30.0, 30.0))
-        grad = 0.0
-        hess = 0.0
-        for t in event_times:
-            at_risk = times >= t
-            is_ev = (times == t) & (events == 1)
-            d_t = int(np.sum(is_ev))
-            if d_t == 0:
-                continue
-            s0 = float(np.sum(exp_bx[at_risk]))
-            s1 = float(np.sum((x * exp_bx)[at_risk]))
-            s2 = float(np.sum((x * x * exp_bx)[at_risk]))
+        eb = float(np.exp(np.clip(beta, -30.0, 30.0)))
 
-            if ties == "efron" and d_t > 1:
-                d0 = float(np.sum(exp_bx[is_ev]))
-                d1 = float(np.sum((x * exp_bx)[is_ev]))
-                d2 = float(np.sum((x * x * exp_bx)[is_ev]))
-                sum_mean = 0.0
-                sum_var = 0.0
-                inv_d = 1.0 / float(d_t)
-                for ell in range(d_t):
-                    w = ell * inv_d
-                    a0 = max(s0 - w * d0, 1e-12)
-                    a1 = s1 - w * d1
-                    a2 = s2 - w * d2
-                    mx = a1 / a0
-                    vx = max((a2 / a0) - mx * mx, 0.0)
-                    sum_mean += mx
-                    sum_var += vx
-                grad += float(np.sum(x[is_ev])) - sum_mean
-                hess += sum_var
-            else:
-                mean_x = s1 / max(s0, 1e-12)
-                var_x = max((s2 / max(s0, 1e-12)) - mean_x * mean_x, 0.0)
-                grad += float(np.sum(x[is_ev])) - float(d_t) * mean_x
-                hess += float(d_t) * var_x
+        # Vectorized contribution for all non-tied (or Breslow) event times
+        if len(d_s) > 0:
+            s0_s = np.maximum(n0_s + n1_s * eb, 1e-12)
+            mx_s = (n1_s * eb) / s0_s
+            vx_s = np.maximum(mx_s * (1.0 - mx_s), 0.0)
+            sum_mean = float(np.sum(d_s * mx_s))
+            sum_var = float(np.sum(d_s * vx_s))
+        else:
+            sum_mean = 0.0
+            sum_var = 0.0
 
-        info = max(hess, 1e-12)
-        step = grad / info
+        # Exact Efron adjustment for tied event times (d_t > 1)
+        for j in tied_idx:
+            dt = int(round(d_tot[j]))
+            w = np.arange(dt, dtype=np.float64) / float(dt)
+            s0_j = n0[j] + n1[j] * eb
+            s1_j = n1[j] * eb
+            d0_j = d0_cnt[j] + d1_cnt[j] * eb
+            d1_j = d1_cnt[j] * eb
+            a0 = np.maximum(s0_j - w * d0_j, 1e-12)
+            a1 = s1_j - w * d1_j
+            mx_j = a1 / a0
+            vx_j = np.maximum(mx_j * (1.0 - mx_j), 0.0)
+            sum_mean += float(np.sum(mx_j))
+            sum_var += float(np.sum(vx_j))
+
+        grad = sum_ev1 - sum_mean
+        info = max(sum_var, 1e-12)
+        step = float(np.clip(grad / info, -2.5, 2.5))
         beta = float(np.clip(beta + step, -10.0, 10.0))
         if abs(step) < 1e-8:
             break

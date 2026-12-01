@@ -11,7 +11,9 @@ Combines:
 
 from __future__ import annotations
 
+import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -26,7 +28,8 @@ from kmdigitize.schema import BBox
 _KM_POS_RE = re.compile(
     r"(kaplan[\s\-–]*meier|survival|at\s+risk|no\.?\s*at\s*risk|number\s+at\s+risk|"
     r"cumulative\s+incidence|event[\s\-–]*free|progression[\s\-–]*free|overall\s+survival|"
-    r"disease[\s\-–]*free|relapse[\s\-–]*free|hazard\s+ratio|log[\s\-–]*rank|km\s+curve|time\s+to\s+)",
+    r"disease[\s\-–]*free|relapse[\s\-–]*free|hazard\s+ratio|log[\s\-–]*rank|km\s+curve|"
+    r"time\s+to\s+|\bpfs\b|\bdfs\b|\befs\b|\brfs\b|\bttdm\b)",
     re.IGNORECASE,
 )
 _NON_KM_RE = re.compile(
@@ -499,12 +502,14 @@ def detect_panel_candidates_on_image(
 
 
 def _page_has_vector_plot_primitives(drawings: list[dict], page_w: float, page_h: float) -> bool:
-    """Distinguish vector figure pages (step curves / coloured strokes) from plain rectangular text tables."""
+    """Distinguish vector figure pages (coloured OR monochrome step curves) from plain rectangular text tables."""
     if not drawings:
         return False
     n_line_segs = 0
     n_colored_segs = 0
     n_step_paths = 0
+    n_horiz_ortho = 0
+    n_vert_ortho = 0
     for d in drawings:
         items = d.get("items") or []
         col = d.get("color")
@@ -521,41 +526,74 @@ def _page_has_vector_plot_primitives(drawings: list[dict], page_w: float, page_h
                 # Ignore full-page horizontal header/footer/table rules (> 70% of page width)
                 if dx < 0.70 * page_w and dy < 0.70 * page_h and (dx > 1.0 or dy > 1.0):
                     local_segs += 1
+                    if dy <= 1.0 and dx > 2.0:
+                        n_horiz_ortho += 1
+                    elif dx <= 1.0 and dy > 2.0:
+                        n_vert_ortho += 1
         n_line_segs += local_segs
         if is_colored:
             n_colored_segs += local_segs
         if local_segs >= 4:
             n_step_paths += 1
-    return (n_colored_segs >= 8 and n_line_segs >= 12) or (n_step_paths >= 1 and n_line_segs >= 16)
+    return (
+        (n_colored_segs >= 8 and n_line_segs >= 12)
+        or (n_step_paths >= 1 and n_line_segs >= 16)
+        or (n_horiz_ortho >= 12 and n_vert_ortho >= 10)
+    )
 
 
 def prescreen_pdf_pages(
     pdf_bytes: bytes,
     min_img_w: int = 200,
     min_img_h: int = 140,
+    recurring_xref_frac: float = 0.20,
 ) -> tuple[int, list[tuple[int, str, bool]]]:
     """Fast Pass-A PyMuPDF scan returning ``(total_pages, [(page_idx, page_text, is_vector_page), ...])``.
 
     Includes BOTH:
-    - Any page with an embedded raster image >= (min_img_w x min_img_h) (even if textless/scanned!), AND
-    - Any page with non-table vector plot drawings + survival/KM text cues.
+    - Any page with a non-recurring embedded raster image >= (min_img_w x min_img_h) (even if textless/scanned!), AND
+    - Any page with non-table vector plot drawings (coloured or monochrome) + survival/KM text cues.
+
+    Automatically deduplicates recurring header/footer/watermark image ``xref``s appearing across
+    ``>= max(3, ceil(recurring_xref_frac * n_pages))`` pages so 500-page dossiers with a repeating
+    banner logo don't force Stage 1 inference on every prose page.
     """
     fitz = _open_pymupdf()
 
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     try:
         n_pages = len(doc)
+        # Pass 0 (fast metadata-only): count how many pages each embedded image xref appears on
+        page_imgs: list[list[tuple[int, int, int]]] = []
+        xref_page_counts: Counter[int] = Counter()
+        for idx in range(n_pages):
+            raw_imgs = doc[idx].get_images(full=True)
+            big_on_page = [
+                (int(im[0]), int(im[2]), int(im[3]))
+                for im in raw_imgs
+                if int(im[2]) >= min_img_w and int(im[3]) >= min_img_h
+            ]
+            page_imgs.append(big_on_page)
+            for xr in {x[0] for x in big_on_page}:
+                xref_page_counts[xr] += 1
+
+        recurring_min = max(3, int(math.ceil(float(recurring_xref_frac) * n_pages)))
+        recurring_xrefs = (
+            {xr for xr, cnt in xref_page_counts.items() if cnt >= recurring_min}
+            if n_pages >= 5
+            else set()
+        )
+
         shortlist: list[tuple[int, str, bool]] = []
         for idx in range(n_pages):
             page = doc[idx]
-            imgs = page.get_images(full=True)
-            has_big_img = any((int(im[2]) >= min_img_w and int(im[3]) >= min_img_h) for im in imgs)
+            has_unique_big_img = any(xr not in recurring_xrefs for xr, _w, _h in page_imgs[idx])
             txt = page.get_text("text") or ""
-            if has_big_img:
+            if has_unique_big_img:
                 shortlist.append((idx, txt, False))
                 continue
 
-            # Check vector plots on pages without big embedded images
+            # Check vector plots on pages without non-recurring big embedded images
             kw_hits = len(_KM_POS_RE.findall(txt))
             if kw_hits >= 1 or bool(_CAPTION_RE.search(txt)):
                 drawings = page.get_drawings()

@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 from PIL import Image, ImageDraw
 
-from kmdigitize.ml.stage2_ocr.calibration import TickObservation
+from kmdigitize.ml.stage2_ocr.calibration import TickObservation, parse_tick_number
 from kmdigitize.ml.stage2_ocr.risk_table import ParsedRiskTable
 from kmdigitize.pdf_scanner import (
     CandidateKMFigure,
@@ -553,7 +553,7 @@ def update_pairwise_reference_arm(
     ref_arm_id: int,
     landmark_times: Optional[list[float]] = None,
 ) -> None:
-    """Recompute pairwise Cox HR & Log-rank statistics against ``ref_arm_id`` directly from existing IPD (<15ms)."""
+    """Recompute pairwise Cox HR, Log-rank, and ensemble HR intervals against ``ref_arm_id`` (<15ms)."""
     if state.ipd_constrained is None or state.ipd_constrained.empty:
         return
     eff_lms = landmark_times
@@ -567,6 +567,17 @@ def update_pairwise_reference_arm(
     )
     state.arm_summaries = arm_stats
     state.pairwise_comparisons = comps
+    if state.ensemble_results and int(ref_arm_id) in state.ensemble_results:
+        from kmdigitize.reconstruction.constrained_ipd import compute_ensemble_pairwise_hr
+
+        avail_ids = sorted(int(v) for v in state.ipd_constrained["arm_id"].unique())
+        state.ensemble_pairwise_hrs = [
+            compute_ensemble_pairwise_hr(state.ensemble_results[int(ref_arm_id)], state.ensemble_results[cid])
+            for cid in avail_ids
+            if cid != int(ref_arm_id) and cid in state.ensemble_results
+        ]
+    else:
+        state.ensemble_pairwise_hrs = []
 
 
 def extract_box_crop_from_plotly_event(
@@ -806,6 +817,20 @@ def load_pdf_preview(pdf_bytes: bytes, page_index: int, dpi: int = 160) -> tuple
         doc.close()
 
 
+def get_pdf_page_count(pdf_bytes: bytes) -> int:
+    """Return total page count of a PDF without rasterizing any page."""
+    try:
+        import pymupdf as fitz  # type: ignore[import-not-found]
+    except ImportError:
+        import fitz  # type: ignore[import-not-found]
+
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        return len(doc)
+    finally:
+        doc.close()
+
+
 def sort_km_candidates(
     candidates: list[CandidateKMFigure],
     mode: str = "page",
@@ -963,28 +988,121 @@ def _get_exact_seed_picker_component() -> Any:
         "%3C/svg%3E"
     )
     html_tpl = """
-    <div class="km-seed-stage">
-      <img class="km-seed-img" alt="Click directly on the curve to place guide pins" draggable="false" />
-      <svg class="km-seed-svg" preserveAspectRatio="none"></svg>
-      <div class="km-seed-hud">Left-click to drop a pin · Right-click to remove last pin</div>
+    <div class="km-seed-wrap">
+      <div class="km-seed-bar">
+        <div class="km-seed-modes">
+          <button type="button" class="km-sm-btn km-sm-pin is-active" title="Left-click directly on curve to place pins">Drop Pins</button>
+          <button type="button" class="km-sm-btn km-sm-pan" title="Drag to pan when zoomed in (or hold Shift+Drag)">Pan</button>
+          <span class="km-seed-hint">Ctrl+Scroll to zoom · Shift+Drag to pan · Right-click removes last pin</span>
+        </div>
+        <div class="km-seed-zoom">
+          <button type="button" class="km-sz-out" title="Zoom out">−</button>
+          <span class="km-sz-pct">100%</span>
+          <button type="button" class="km-sz-in" title="Zoom in">+</button>
+          <button type="button" class="km-sz-rst" title="Reset zoom & pan">Reset</button>
+        </div>
+      </div>
+      <div class="km-seed-vp">
+        <div class="km-seed-stage">
+          <img class="km-seed-img" alt="Click directly on the curve to place guide pins" draggable="false" />
+          <svg class="km-seed-svg" preserveAspectRatio="none"></svg>
+        </div>
+        <div class="km-seed-hud">Left-click to drop a pin · Right-click to remove last pin</div>
+      </div>
     </div>
     """
     css_tpl = f"""
+    .km-seed-wrap {{
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      color: #1B263B;
+      width: 100%;
+    }}
+    .km-seed-bar {{
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px 12px;
+      padding: 5px 10px;
+      background: #F8FAFC;
+      border: 1px solid rgba(27, 38, 59, 0.14);
+      border-bottom: none;
+      border-radius: 7px 7px 0 0;
+      font-size: 12.5px;
+    }}
+    .km-seed-modes {{
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }}
+    .km-sm-btn, .km-seed-zoom button {{
+      background: #FFFFFF;
+      border: 1px solid rgba(27, 38, 59, 0.22);
+      border-radius: 5px;
+      color: #1B263B;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 2px 8px;
+      cursor: pointer;
+      line-height: 1.35;
+    }}
+    .km-sm-btn.is-active {{
+      background: #1D3557;
+      border-color: #1D3557;
+      color: #FFFFFF;
+    }}
+    .km-seed-hint {{
+      color: #5C6B7A;
+      font-size: 11.5px;
+      margin-left: 4px;
+    }}
+    .km-seed-zoom {{
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }}
+    .km-sz-pct {{
+      min-width: 40px;
+      text-align: center;
+      font-size: 12px;
+      font-weight: 600;
+      color: #4A5568;
+    }}
+    .km-seed-vp {{
+      position: relative;
+      width: 100%;
+      max-height: 70vh;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      overflow: hidden;
+      background: #FFFFFF;
+      border: 1px solid rgba(27, 38, 59, 0.14);
+      border-radius: 0 0 7px 7px;
+      line-height: 0;
+      user-select: none;
+      cursor: url("{red_cross_svg}") 14 14, crosshair;
+    }}
+    .km-seed-vp.is-pan-mode {{
+      cursor: grab;
+    }}
+    .km-seed-vp.is-dragging {{
+      cursor: grabbing;
+    }}
     .km-seed-stage {{
       position: relative;
       display: inline-block;
-      width: 100%;
-      user-select: none;
-      line-height: 0;
-      border: 1px solid rgba(0, 0, 0, 0.12);
-      border-radius: 6px;
-      overflow: hidden;
-      cursor: url("{red_cross_svg}") 14 14, crosshair;
+      max-width: 100%;
+      transform-origin: 0 0;
+      will-change: transform;
     }}
     .km-seed-img {{
-      width: 100%;
-      height: auto;
       display: block;
+      max-width: 100%;
+      max-height: 70vh;
+      width: auto;
+      height: auto;
       pointer-events: none;
     }}
     .km-seed-svg {{
@@ -998,7 +1116,7 @@ def _get_exact_seed_picker_component() -> Any:
       position: absolute;
       top: 8px;
       left: 8px;
-      background: rgba(27, 38, 59, 0.86);
+      background: rgba(27, 38, 59, 0.88);
       color: #FFFFFF;
       font-family: system-ui, -apple-system, sans-serif;
       font-size: 12px;
@@ -1012,14 +1130,22 @@ def _get_exact_seed_picker_component() -> Any:
     export default function(component) {
       const { data, setTriggerValue, parentElement } = component;
       if (!data) return;
+      const vp = parentElement.querySelector('.km-seed-vp');
       const stage = parentElement.querySelector('.km-seed-stage');
       const img = parentElement.querySelector('.km-seed-img');
       const svg = parentElement.querySelector('.km-seed-svg');
       const hud = parentElement.querySelector('.km-seed-hud');
-      if (!stage || !img || !svg) return;
+      const btnPin = parentElement.querySelector('.km-sm-pin');
+      const btnPan = parentElement.querySelector('.km-sm-pan');
+      const btnIn = parentElement.querySelector('.km-sz-in');
+      const btnOut = parentElement.querySelector('.km-sz-out');
+      const btnRst = parentElement.querySelector('.km-sz-rst');
+      const zPct = parentElement.querySelector('.km-sz-pct');
+      if (!vp || !stage || !img || !svg) return;
 
       const imgW = Number(data.img_w) || 1;
       const imgH = Number(data.img_h) || 1;
+      const curveType = data.curve_type || 'survival';
       if (img.getAttribute('data-sig') !== data.img_sig) {
         img.src = data.img_uri;
         img.setAttribute('data-sig', data.img_sig || '');
@@ -1033,46 +1159,101 @@ def _get_exact_seed_picker_component() -> Any:
         return el;
       };
 
-      const arm = Math.max(10, Math.round(Math.min(imgW, imgH) / 42));
-      const badgeR = Math.max(7, Math.round(arm * 0.62));
-      const fontPx = Math.max(9, Math.round(badgeR * 1.25));
+      const arm = Math.max(9, Math.round(Math.min(imgW, imgH) / 46));
+      const badgeR = Math.max(6.5, Math.round(arm * 0.6));
+      const fontPx = Math.max(8.5, Math.round(badgeR * 1.25));
       let curPins = Array.isArray(data.pins) ? data.pins.map((p) => ({ x: Number(p.x), y: Number(p.y) })) : [];
+
+      if (typeof vp._kmScale !== 'number') {
+        vp._kmScale = 1.0;
+        vp._kmTx = 0.0;
+        vp._kmTy = 0.0;
+        vp._kmPanMode = false;
+      }
+
+      const updateModeUI = () => {
+        btnPin && btnPin.classList.toggle('is-active', !vp._kmPanMode);
+        btnPan && btnPan.classList.toggle('is-active', !!vp._kmPanMode);
+        vp.classList.toggle('is-pan-mode', !!vp._kmPanMode);
+      };
+      updateModeUI();
+
+      const clampPan = () => {
+        const vw = stage.offsetWidth || vp.clientWidth || 1;
+        const vh = stage.offsetHeight || vp.clientHeight || 1;
+        if (vp._kmScale <= 1.001) {
+          vp._kmScale = 1.0;
+          vp._kmTx = 0.0;
+          vp._kmTy = 0.0;
+        } else {
+          const sw = vw * vp._kmScale;
+          const sh = vh * vp._kmScale;
+          vp._kmTx = Math.min(0, Math.max(vw - sw, vp._kmTx));
+          vp._kmTy = Math.min(0, Math.max(vh - sh, vp._kmTy));
+        }
+      };
+      const applyTransform = () => {
+        clampPan();
+        stage.style.transform = `translate(${vp._kmTx}px, ${vp._kmTy}px) scale(${vp._kmScale})`;
+        if (zPct) zPct.textContent = `${Math.round(vp._kmScale * 100)}%`;
+      };
+      applyTransform();
+
+      const zoomAt = (factor, clientX, clientY) => {
+        const rect = stage.getBoundingClientRect();
+        const px = (clientX - rect.left) / Math.max(vp._kmScale, 1e-4);
+        const py = (clientY - rect.top) / Math.max(vp._kmScale, 1e-4);
+        const oldS = vp._kmScale;
+        const newS = Math.min(8.0, Math.max(1.0, oldS * factor));
+        if (Math.abs(newS - oldS) < 1e-4) return;
+        vp._kmTx += px * (oldS - newS);
+        vp._kmTy += py * (oldS - newS);
+        vp._kmScale = newS;
+        applyTransform();
+      };
 
       const renderPins = (pins) => {
         while (svg.firstChild) svg.removeChild(svg.firstChild);
         if (!pins || pins.length === 0) return;
 
-        // Draw crisp dashed step preview connecting pins left-to-right when >= 2 pins
+        // Draw crisp monotonic dashed step preview matching Patch Segment Directly!
         if (pins.length >= 2) {
           const sorted = [...pins].sort((a, b) => a.x - b.x);
+          const mon = sorted.map((p) => ({ x: p.x, y: p.y }));
+          for (let i = 1; i < mon.length; i++) {
+            if (curveType === 'cuminc') {
+              mon[i].y = Math.min(mon[i].y, mon[i - 1].y);
+            } else {
+              mon[i].y = Math.max(mon[i].y, mon[i - 1].y);
+            }
+          }
           const pts = [];
-          for (let i = 0; i < sorted.length; i++) {
-            if (i > 0) pts.push(`${sorted[i].x},${sorted[i - 1].y}`);
-            pts.push(`${sorted[i].x},${sorted[i].y}`);
+          for (let i = 0; i < mon.length; i++) {
+            if (i > 0) pts.push(`${mon[i].x},${mon[i - 1].y}`);
+            pts.push(`${mon[i].x},${mon[i].y}`);
           }
           const dStr = pts.join(' ');
           svg.appendChild(mk('polyline', {
             points: dStr, fill: 'none', stroke: '#FFFFFF',
-            'stroke-width': Math.max(3, Math.round(arm * 0.28)), 'stroke-opacity': 0.85,
+            'stroke-width': 3.6, 'stroke-opacity': 0.85, 'vector-effect': 'non-scaling-stroke',
           }));
           svg.appendChild(mk('polyline', {
             points: dStr, fill: 'none', stroke: '#E63946',
-            'stroke-width': Math.max(1.8, Math.round(arm * 0.16)), 'stroke-dasharray': `${Math.round(arm * 0.6)},${Math.round(arm * 0.4)}`,
+            'stroke-width': 2.0, 'stroke-dasharray': '7,4', 'vector-effect': 'non-scaling-stroke',
           }));
         }
 
         pins.forEach((pt, idx) => {
           const x = pt.x, y = pt.y;
-          svg.appendChild(mk('line', { x1: x - arm, x2: x + arm, y1: y, y2: y, stroke: '#FFFFFF', 'stroke-width': 4.5 }));
-          svg.appendChild(mk('line', { x1: x, x2: x, y1: y - arm, y2: y + arm, stroke: '#FFFFFF', 'stroke-width': 4.5 }));
-          svg.appendChild(mk('line', { x1: x - arm, x2: x + arm, y1: y, y2: y, stroke: '#E63946', 'stroke-width': 2.2 }));
-          svg.appendChild(mk('line', { x1: x, x2: x, y1: y - arm, y2: y + arm, stroke: '#E63946', 'stroke-width': 2.2 }));
-          svg.appendChild(mk('circle', { cx: x, cy: y, r: Math.max(4, Math.round(arm * 0.35)), fill: 'none', stroke: '#E63946', 'stroke-width': 1.8 }));
+          svg.appendChild(mk('line', { x1: x - arm, x2: x + arm, y1: y, y2: y, stroke: '#FFFFFF', 'stroke-width': 4.0, 'vector-effect': 'non-scaling-stroke' }));
+          svg.appendChild(mk('line', { x1: x, x2: x, y1: y - arm, y2: y + arm, stroke: '#FFFFFF', 'stroke-width': 4.0, 'vector-effect': 'non-scaling-stroke' }));
+          svg.appendChild(mk('line', { x1: x - arm, x2: x + arm, y1: y, y2: y, stroke: '#E63946', 'stroke-width': 2.0, 'vector-effect': 'non-scaling-stroke' }));
+          svg.appendChild(mk('line', { x1: x, x2: x, y1: y - arm, y2: y + arm, stroke: '#E63946', 'stroke-width': 2.0, 'vector-effect': 'non-scaling-stroke' }));
+          svg.appendChild(mk('circle', { cx: x, cy: y, r: Math.max(4, Math.round(arm * 0.35)), fill: 'none', stroke: '#E63946', 'stroke-width': 1.6, 'vector-effect': 'non-scaling-stroke' }));
 
-          // Numbered badge slightly top-right of pin
           const bx = Math.min(imgW - badgeR - 2, x + arm * 0.85);
           const by = Math.max(badgeR + 2, y - arm * 0.85);
-          svg.appendChild(mk('circle', { cx: bx, cy: by, r: badgeR, fill: '#E63946', stroke: '#FFFFFF', 'stroke-width': 1.5 }));
+          svg.appendChild(mk('circle', { cx: bx, cy: by, r: badgeR, fill: '#E63946', stroke: '#FFFFFF', 'stroke-width': 1.4 }));
           const txt = mk('text', {
             x: bx, y: by, fill: '#FFFFFF', 'font-size': fontPx, 'font-weight': '700',
             'font-family': 'system-ui, -apple-system, sans-serif',
@@ -1086,7 +1267,7 @@ def _get_exact_seed_picker_component() -> Any:
       renderPins(curPins);
       if (hud) {
         hud.textContent = curPins.length > 0
-          ? `${curPins.length} pin(s) placed — left-click to add another · right-click to undo last`
+          ? `${curPins.length} pin(s) placed — click to add · right-click removes last`
           : 'Left-click on the missed/drifted curve to drop pin #1';
       }
 
@@ -1100,11 +1281,52 @@ def _get_exact_seed_picker_component() -> Any:
         };
       };
 
-      const onMove = (e) => {
-        const pt = eventToImgXY(e);
-        if (hud) hud.textContent = `x = ${pt.x.toFixed(1)} px, y = ${pt.y.toFixed(1)} px — click to drop pin #${curPins.length + 1}`;
+      let dragging = false;
+      let didDrag = false;
+      let startX = 0, startY = 0, baseTx = 0, baseTy = 0;
+
+      const onDown = (e) => {
+        const wantPan = (e.button === 1) || (e.button === 0 && (vp._kmPanMode || e.shiftKey));
+        if (!wantPan) return;
+        e.preventDefault();
+        dragging = true;
+        didDrag = false;
+        startX = e.clientX;
+        startY = e.clientY;
+        baseTx = vp._kmTx;
+        baseTy = vp._kmTy;
+        vp.classList.add('is-dragging');
       };
+
+      const onMove = (e) => {
+        if (dragging) {
+          const dx = e.clientX - startX;
+          const dy = e.clientY - startY;
+          if (Math.hypot(dx, dy) > 3) didDrag = true;
+          vp._kmTx = baseTx + dx;
+          vp._kmTy = baseTy + dy;
+          applyTransform();
+          return;
+        }
+        const pt = eventToImgXY(e);
+        if (hud) {
+          hud.textContent = vp._kmPanMode
+            ? `Pan mode · x = ${pt.x.toFixed(1)} px, y = ${pt.y.toFixed(1)} px`
+            : `x = ${pt.x.toFixed(1)} px, y = ${pt.y.toFixed(1)} px — click to drop pin #${curPins.length + 1}`;
+        }
+      };
+
+      const onUp = () => {
+        if (!dragging) return;
+        dragging = false;
+        vp.classList.remove('is-dragging');
+      };
+
       const onClick = (e) => {
+        if (vp._kmPanMode || e.shiftKey || didDrag) {
+          didDrag = false;
+          return;
+        }
         e.preventDefault();
         const pt = eventToImgXY(e);
         curPins = [...curPins, pt];
@@ -1112,6 +1334,7 @@ def _get_exact_seed_picker_component() -> Any:
         if (hud) hud.textContent = `Dropped pin #${curPins.length} at (${pt.x.toFixed(1)}, ${pt.y.toFixed(1)}) px`;
         setTriggerValue('clicked_xy', { x: pt.x, y: pt.y, ts: Date.now() });
       };
+
       const onContext = (e) => {
         e.preventDefault();
         if (curPins.length > 0) {
@@ -1122,13 +1345,46 @@ def _get_exact_seed_picker_component() -> Any:
         }
       };
 
-      stage.addEventListener('mousemove', onMove);
-      stage.addEventListener('click', onClick);
-      stage.addEventListener('contextmenu', onContext);
+      const onWheel = (e) => {
+        if (!e.ctrlKey && !e.metaKey) return;
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.2 : 1.0 / 1.2;
+        zoomAt(factor, e.clientX, e.clientY);
+      };
+
+      const setPinMode = () => { vp._kmPanMode = false; updateModeUI(); };
+      const setPanMode = () => { vp._kmPanMode = true; updateModeUI(); };
+      const onBtnIn = () => { const r = vp.getBoundingClientRect(); zoomAt(1.35, r.left + r.width / 2, r.top + r.height / 2); };
+      const onBtnOut = () => { const r = vp.getBoundingClientRect(); zoomAt(1.0 / 1.35, r.left + r.width / 2, r.top + r.height / 2); };
+      const onBtnRst = () => { vp._kmScale = 1.0; vp._kmTx = 0.0; vp._kmTy = 0.0; applyTransform(); };
+
+      const onWinMove = (e) => { if (dragging) onMove(e); };
+      vp.addEventListener('mousedown', onDown);
+      vp.addEventListener('mousemove', onMove);
+      window.addEventListener('mousemove', onWinMove);
+      window.addEventListener('mouseup', onUp);
+      vp.addEventListener('click', onClick);
+      vp.addEventListener('contextmenu', onContext);
+      vp.addEventListener('wheel', onWheel, { passive: false });
+      btnPin && btnPin.addEventListener('click', setPinMode);
+      btnPan && btnPan.addEventListener('click', setPanMode);
+      btnIn && btnIn.addEventListener('click', onBtnIn);
+      btnOut && btnOut.addEventListener('click', onBtnOut);
+      btnRst && btnRst.addEventListener('click', onBtnRst);
+
       return () => {
-        stage.removeEventListener('mousemove', onMove);
-        stage.removeEventListener('click', onClick);
-        stage.removeEventListener('contextmenu', onContext);
+        vp.removeEventListener('mousedown', onDown);
+        vp.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mousemove', onWinMove);
+        window.removeEventListener('mouseup', onUp);
+        vp.removeEventListener('click', onClick);
+        vp.removeEventListener('contextmenu', onContext);
+        vp.removeEventListener('wheel', onWheel);
+        btnPin && btnPin.removeEventListener('click', setPinMode);
+        btnPan && btnPan.removeEventListener('click', setPanMode);
+        btnIn && btnIn.removeEventListener('click', onBtnIn);
+        btnOut && btnOut.removeEventListener('click', onBtnOut);
+        btnRst && btnRst.removeEventListener('click', onBtnRst);
       };
     }
     """
@@ -1189,7 +1445,7 @@ def build_qc_viewer_payload(state: DigitizationState, state_rev: int = 0) -> dic
 
     reconstructed: list[dict[str, Any]] = []
     if state.calibration is not None and state.arm_results_constrained:
-        y_scale = "proportion" if state.source_kind == "vector_pdf" else state.calibration.y_scale
+        y_scale = state.calibration.y_scale
         for idx, res in enumerate(state.arm_results_constrained):
             km = fit_kaplan_meier(res.ipd["time"].to_numpy(), res.ipd["status"].to_numpy(), start_time=state.start_time)
             kt = km["times"]
@@ -1202,11 +1458,23 @@ def build_qc_viewer_payload(state: DigitizationState, state_rev: int = 0) -> dic
             reconstructed.append(
                 {
                     "label": get_arm_display_label(state, res.arm_id),
+                    "mae": round(float(res.km_mae), 4),
                     "color": color_by_arm_id.get(res.arm_id, OVERLAY_PALETTE[idx % len(OVERLAY_PALETTE)]),
                     "dash": dash_by_arm_id.get(res.arm_id, svg_dashes[idx % len(svg_dashes)]),
                     "points": pts_r,
                 }
             )
+
+    calib_meta: Optional[dict[str, Any]] = None
+    if state.calibration is not None:
+        calib_meta = {
+            "x_slope": float(state.calibration.x_slope),
+            "x_intercept": float(state.calibration.x_intercept),
+            "y_slope": float(state.calibration.y_slope),
+            "y_intercept": float(state.calibration.y_intercept),
+            "y_scale": str(state.calibration.y_scale),
+            "curve_type": str(state.curve_type),
+        }
 
     return {
         "sig": f"qc_rev_{state_rev}_{w}x{h}_{len(digitized)}_{len(reconstructed)}",
@@ -1215,6 +1483,7 @@ def build_qc_viewer_payload(state: DigitizationState, state_rev: int = 0) -> dic
         "img_w": int(w),
         "img_h": int(h),
         "panel_box": panel_box,
+        "calib": calib_meta,
         "digitized": digitized,
         "reconstructed": reconstructed,
     }
@@ -1238,8 +1507,10 @@ def _get_qc_viewer_component() -> Any:
           <label class="km-qc-chk km-lbl-cens"><input type="checkbox" class="km-t-cens" checked /> Censoring marks (+)</label>
           <label class="km-qc-chk"><input type="checkbox" class="km-t-box" checked /> Panel box</label>
           <label class="km-qc-chk"><input type="checkbox" class="km-t-leg" checked /> Legend</label>
+          <button type="button" class="km-leg-flip" title="Move legend between top-right and bottom-left">↗/↙</button>
         </div>
         <div class="km-qc-zoom">
+          <label class="km-qc-chk km-wheel-chk" title="Enable mouse-wheel zoom without holding Ctrl"><input type="checkbox" class="km-t-wheel" /> Wheel zoom</label>
           <button type="button" class="km-z-out" title="Zoom out">−</button>
           <span class="km-z-pct">100%</span>
           <button type="button" class="km-z-in" title="Zoom in">+</button>
@@ -1252,6 +1523,7 @@ def _get_qc_viewer_component() -> Any:
           <svg class="km-qc-svg" preserveAspectRatio="none"></svg>
         </div>
         <div class="km-qc-legend"></div>
+        <div class="km-qc-readout" style="display:none;"></div>
       </div>
     </div>
     """
@@ -1277,7 +1549,7 @@ def _get_qc_viewer_component() -> Any:
     .km-qc-toggles {
       display: flex;
       flex-wrap: wrap;
-      gap: 12px;
+      gap: 11px;
       align-items: center;
     }
     .km-qc-chk {
@@ -1299,23 +1571,28 @@ def _get_qc_viewer_component() -> Any:
       opacity: 0.45;
       pointer-events: none;
     }
+    .km-wheel-chk {
+      font-size: 12px;
+      color: #4A5568;
+      margin-right: 4px;
+    }
     .km-qc-zoom {
       display: inline-flex;
       align-items: center;
       gap: 4px;
     }
-    .km-qc-zoom button {
+    .km-qc-zoom button, .km-leg-flip {
       background: #FFFFFF;
       border: 1px solid rgba(27, 38, 59, 0.22);
       border-radius: 5px;
       color: #1B263B;
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 600;
       padding: 2px 8px;
       cursor: pointer;
       line-height: 1.35;
     }
-    .km-qc-zoom button:hover {
+    .km-qc-zoom button:hover, .km-leg-flip:hover {
       background: #EDF2F7;
     }
     .km-z-pct {
@@ -1328,6 +1605,10 @@ def _get_qc_viewer_component() -> Any:
     .km-qc-vp {
       position: relative;
       width: 100%;
+      max-height: 70vh;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
       overflow: hidden;
       background: #FFFFFF;
       border: 1px solid rgba(27, 38, 59, 0.14);
@@ -1344,14 +1625,17 @@ def _get_qc_viewer_component() -> Any:
     }
     .km-qc-stage {
       position: relative;
-      width: 100%;
+      display: inline-block;
+      max-width: 100%;
       transform-origin: 0 0;
       will-change: transform;
     }
     .km-qc-img {
-      width: 100%;
-      height: auto;
       display: block;
+      max-width: 100%;
+      max-height: 70vh;
+      width: auto;
+      height: auto;
       pointer-events: none;
     }
     .km-qc-svg {
@@ -1365,7 +1649,7 @@ def _get_qc_viewer_component() -> Any:
       position: absolute;
       top: 10px;
       right: 10px;
-      background: rgba(255, 255, 255, 0.90);
+      background: rgba(255, 255, 255, 0.92);
       border: 1px solid rgba(27, 38, 59, 0.18);
       border-radius: 6px;
       padding: 6px 9px;
@@ -1374,6 +1658,26 @@ def _get_qc_viewer_component() -> Any:
       box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
       pointer-events: none;
       max-width: 48%;
+    }
+    .km-qc-legend.is-bl {
+      top: auto;
+      right: auto;
+      bottom: 10px;
+      left: 10px;
+    }
+    .km-qc-readout {
+      position: absolute;
+      bottom: 8px;
+      right: 10px;
+      background: rgba(27, 38, 59, 0.88);
+      color: #FFFFFF;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1.3;
+      padding: 4px 9px;
+      border-radius: 5px;
+      pointer-events: none;
+      font-variant-numeric: tabular-nums;
     }
     .km-leg-row {
       display: flex;
@@ -1398,12 +1702,15 @@ def _get_qc_viewer_component() -> Any:
       const img = parentElement.querySelector('.km-qc-img');
       const svg = parentElement.querySelector('.km-qc-svg');
       const leg = parentElement.querySelector('.km-qc-legend');
+      const readout = parentElement.querySelector('.km-qc-readout');
       const tDig = parentElement.querySelector('.km-t-dig');
       const tIpd = parentElement.querySelector('.km-t-ipd');
       const tCens = parentElement.querySelector('.km-t-cens');
       const lblCens = parentElement.querySelector('.km-lbl-cens');
       const tBox = parentElement.querySelector('.km-t-box');
       const tLeg = parentElement.querySelector('.km-t-leg');
+      const tWheel = parentElement.querySelector('.km-t-wheel');
+      const btnFlip = parentElement.querySelector('.km-leg-flip');
       const btnIn = parentElement.querySelector('.km-z-in');
       const btnOut = parentElement.querySelector('.km-z-out');
       const btnRst = parentElement.querySelector('.km-z-rst');
@@ -1427,7 +1734,6 @@ def _get_qc_viewer_component() -> Any:
         return out.join(' ');
       };
 
-      // Update PNG only when state revision changes
       const imgW = Number(data.img_w) || 1;
       const imgH = Number(data.img_h) || 1;
       if (img.getAttribute('data-img-sig') !== data.img_sig) {
@@ -1436,7 +1742,6 @@ def _get_qc_viewer_component() -> Any:
       }
       svg.setAttribute('viewBox', `0 0 ${imgW} ${imgH}`);
 
-      // Rebuild lightweight SVG vector layers only when revision signature changes
       let gBox = svg.querySelector('.km-layer-box');
       let gDig = svg.querySelector('.km-layer-dig');
       let gCens = svg.querySelector('.km-layer-cens');
@@ -1539,7 +1844,10 @@ def _get_qc_viewer_component() -> Any:
           leg.appendChild(row);
         };
         for (const a of digList) addRow(`Digitized: ${a.label}`, a.color, null, 0.78, 2.8);
-        for (const r of recList) addRow(`Reconstructed IPD: ${r.label}`, r.color, r.dash || '7,4', 1.0, 2.0);
+        for (const r of recList) {
+          const maeTxt = (typeof r.mae === 'number' && Number.isFinite(r.mae)) ? ` (MAE=${r.mae.toFixed(4)})` : '';
+          addRow(`IPD: ${r.label}${maeTxt}`, r.color, r.dash || '7,4', 1.0, 2.0);
+        }
       };
 
       const applyLayerVisibility = () => {
@@ -1552,7 +1860,6 @@ def _get_qc_viewer_component() -> Any:
       };
       applyLayerVisibility();
 
-      // Persist zoom/pan state across harmless Streamlit parent reruns via DOM properties on vp
       if (typeof vp._kmScale !== 'number') {
         vp._kmScale = 1.0;
         vp._kmTx = 0.0;
@@ -1560,8 +1867,8 @@ def _get_qc_viewer_component() -> Any:
       }
 
       const clampPan = () => {
-        const vw = vp.clientWidth || 1;
-        const vh = vp.clientHeight || 1;
+        const vw = stage.offsetWidth || vp.clientWidth || 1;
+        const vh = stage.offsetHeight || vp.clientHeight || 1;
         const sw = vw * vp._kmScale;
         const sh = vh * vp._kmScale;
         if (vp._kmScale <= 1.001) {
@@ -1583,26 +1890,49 @@ def _get_qc_viewer_component() -> Any:
       applyTransform();
 
       const zoomAt = (factor, clientX, clientY) => {
-        const rect = vp.getBoundingClientRect();
-        const px = clientX - rect.left;
-        const py = clientY - rect.top;
+        const rect = stage.getBoundingClientRect();
+        const px = (clientX - rect.left) / Math.max(vp._kmScale, 1e-4);
+        const py = (clientY - rect.top) / Math.max(vp._kmScale, 1e-4);
         const oldS = vp._kmScale;
         const newS = Math.min(8.0, Math.max(1.0, oldS * factor));
         if (Math.abs(newS - oldS) < 1e-4) return;
-        const ratio = newS / oldS;
-        vp._kmTx = px - ratio * (px - vp._kmTx);
-        vp._kmTy = py - ratio * (py - vp._kmTy);
+        vp._kmTx += px * (oldS - newS);
+        vp._kmTy += py * (oldS - newS);
         vp._kmScale = newS;
         applyTransform();
       };
 
       const onWheel = (e) => {
-        // When already at 100% and scrolling down, let the parent Streamlit page scroll naturally!
-        if (vp._kmScale <= 1.001 && e.deltaY > 0) return;
+        // Never hijack normal vertical page scrolling unless Ctrl/Cmd is held or Wheel zoom is checked!
+        const wheelEnabled = e.ctrlKey || e.metaKey || (tWheel && tWheel.checked);
+        if (!wheelEnabled) return;
         e.preventDefault();
         const factor = e.deltaY < 0 ? 1.18 : 1.0 / 1.18;
         zoomAt(factor, e.clientX, e.clientY);
       };
+
+      const onHover = (e) => {
+        if (!readout) return;
+        const rect = img.getBoundingClientRect();
+        if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) {
+          readout.style.display = 'none';
+          return;
+        }
+        const ix = ((e.clientX - rect.left) / Math.max(rect.width, 1)) * imgW;
+        const iy = ((e.clientY - rect.top) / Math.max(rect.height, 1)) * imgH;
+        const c = data.calib;
+        if (c) {
+          const tVal = c.x_slope * ix + c.x_intercept;
+          const yVal = c.y_slope * iy + c.y_intercept;
+          const ySym = c.curve_type === 'cuminc' ? 'F' : 'S';
+          const yFmt = c.y_scale === 'percent' ? `${yVal.toFixed(1)}%` : `${(yVal * 100).toFixed(1)}%`;
+          readout.textContent = `t = ${tVal.toFixed(2)} · ${ySym} = ${yFmt}  (${ix.toFixed(0)}, ${iy.toFixed(0)} px)`;
+        } else {
+          readout.textContent = `x = ${ix.toFixed(1)} px, y = ${iy.toFixed(1)} px`;
+        }
+        readout.style.display = '';
+      };
+      const onLeave = () => { if (readout) readout.style.display = 'none'; };
 
       let dragging = false;
       let startX = 0, startY = 0, baseTx = 0, baseTy = 0;
@@ -1632,6 +1962,7 @@ def _get_qc_viewer_component() -> Any:
         vp._kmTy = 0.0;
         applyTransform();
       };
+      const onFlip = () => { if (leg) leg.classList.toggle('is-bl'); };
       const onBtnIn = () => {
         const r = vp.getBoundingClientRect();
         zoomAt(1.35, r.left + r.width / 2, r.top + r.height / 2);
@@ -1644,10 +1975,13 @@ def _get_qc_viewer_component() -> Any:
       const toggles = [tDig, tIpd, tCens, tBox, tLeg];
       toggles.forEach((el) => el && el.addEventListener('change', applyLayerVisibility));
       vp.addEventListener('wheel', onWheel, { passive: false });
+      vp.addEventListener('mousemove', onHover);
+      vp.addEventListener('mouseleave', onLeave);
       vp.addEventListener('mousedown', onDown);
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
       vp.addEventListener('dblclick', onDblClick);
+      btnFlip && btnFlip.addEventListener('click', onFlip);
       btnIn && btnIn.addEventListener('click', onBtnIn);
       btnOut && btnOut.addEventListener('click', onBtnOut);
       btnRst && btnRst.addEventListener('click', onDblClick);
@@ -1655,10 +1989,13 @@ def _get_qc_viewer_component() -> Any:
       return () => {
         toggles.forEach((el) => el && el.removeEventListener('change', applyLayerVisibility));
         vp.removeEventListener('wheel', onWheel);
+        vp.removeEventListener('mousemove', onHover);
+        vp.removeEventListener('mouseleave', onLeave);
         vp.removeEventListener('mousedown', onDown);
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
         vp.removeEventListener('dblclick', onDblClick);
+        btnFlip && btnFlip.removeEventListener('click', onFlip);
         btnIn && btnIn.removeEventListener('click', onBtnIn);
         btnOut && btnOut.removeEventListener('click', onBtnOut);
         btnRst && btnRst.removeEventListener('click', onDblClick);
@@ -1672,6 +2009,635 @@ def _get_qc_viewer_component() -> Any:
         js=js_tpl,
     )
     return _QC_VIEWER_COMPONENT
+
+
+_CAL_VIEWER_COMPONENT: Any = None
+_CROP_PICKER_COMPONENT: Any = None
+
+
+def build_calibration_viewer_payload(
+    state: DigitizationState,
+    state_rev: int = 0,
+    cached_img_uri: Optional[str] = None,
+) -> dict[str, Any]:
+    """Build a compact (~250 KB) PNG+SVG payload for Tab 3 Axis Calibration (replaces 21 MB Plotly go.Image)."""
+    img_rgb = state.image.convert("RGB")
+    w, h = img_rgb.size
+    cal = state.calibration
+
+    panel_box: Optional[dict[str, float]] = None
+    if state.layout is not None:
+        p = state.layout.plot_panel
+        panel_box = {
+            "x1": round(float(p.x1), 1),
+            "y1": round(float(p.y1), 1),
+            "x2": round(float(p.x2), 1),
+            "y2": round(float(p.y2), 1),
+        }
+
+    spine_y = (
+        float(state.spine.x_spine_y)
+        if state.spine is not None
+        else (float(state.layout.plot_panel.y2) if state.layout is not None else 0.72 * h)
+    )
+    spine_x = (
+        float(state.spine.y_spine_x)
+        if state.spine is not None
+        else (float(state.layout.plot_panel.x1) if state.layout is not None else 0.14 * w)
+    )
+
+    x_mask = list(cal.x_inlier_mask) if (cal is not None and len(cal.x_inlier_mask) == len(state.x_ticks_obs)) else [True] * len(state.x_ticks_obs)
+    y_mask = list(cal.y_inlier_mask) if (cal is not None and len(cal.y_inlier_mask) == len(state.y_ticks_obs)) else [True] * len(state.y_ticks_obs)
+
+    x_ticks = [
+        {
+            "px": round(float(t.px), 1),
+            "val": float(t.parsed_value),
+            "label": f"{t.parsed_value:g} ({t.px:.0f}px)",
+            "inlier": bool(inlier),
+        }
+        for t, inlier in zip(state.x_ticks_obs, x_mask)
+        if t.parsed_value is not None
+    ]
+    y_ticks = [
+        {
+            "px": round(float(t.px), 1),
+            "val": float(t.parsed_value),
+            "label": f"{t.parsed_value:g} ({t.px:.0f}px)",
+            "inlier": bool(inlier),
+        }
+        for t, inlier in zip(state.y_ticks_obs, y_mask)
+        if t.parsed_value is not None
+    ]
+
+    return {
+        "sig": f"cal_rev_{state_rev}_{w}x{h}_{len(x_ticks)}_{len(y_ticks)}",
+        "img_sig": f"cal_img_{state_rev}_{w}x{h}",
+        "img_uri": cached_img_uri or pil_to_png_data_uri(img_rgb),
+        "img_w": int(w),
+        "img_h": int(h),
+        "panel_box": panel_box,
+        "spine_x": round(spine_x, 1),
+        "spine_y": round(spine_y, 1),
+        "x_ticks": x_ticks,
+        "y_ticks": y_ticks,
+    }
+
+
+def _get_calibration_viewer_component() -> Any:
+    """Register a lightweight PNG+SVG pan/zoom & click-to-add-tick Axis Calibration viewer."""
+    global _CAL_VIEWER_COMPONENT
+    import streamlit as st
+
+    mgr = st.components.v2.get_bidi_component_manager()
+    if _CAL_VIEWER_COMPONENT is not None and mgr.get("kmdigitize_cal_viewer") is not None:
+        return _CAL_VIEWER_COMPONENT
+
+    html_tpl = """
+    <div class="km-cal-wrap">
+      <div class="km-cal-bar">
+        <div class="km-cal-modes">
+          <button type="button" class="km-cm-btn km-cm-pan is-active">Pan / Inspect</button>
+          <button type="button" class="km-cm-btn km-cm-addx">+ Click to Add X-Tick</button>
+          <button type="button" class="km-cm-btn km-cm-addy">+ Click to Add Y-Tick</button>
+        </div>
+        <div class="km-cal-zoom">
+          <button type="button" class="km-cz-out">−</button>
+          <span class="km-cz-pct">100%</span>
+          <button type="button" class="km-cz-in">+</button>
+          <button type="button" class="km-cz-rst">Reset</button>
+        </div>
+      </div>
+      <div class="km-cal-vp">
+        <div class="km-cal-stage">
+          <img class="km-cal-img" alt="Axis Calibration Overlay" draggable="false" />
+          <svg class="km-cal-svg" preserveAspectRatio="none"></svg>
+        </div>
+        <div class="km-cal-hud">Hover to inspect pixel coords · Ctrl+Scroll or +/− to zoom</div>
+      </div>
+    </div>
+    """
+    css_tpl = """
+    .km-cal-wrap {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      color: #1B263B;
+      width: 100%;
+    }
+    .km-cal-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 6px 12px;
+      padding: 6px 10px;
+      background: #F8FAFC;
+      border: 1px solid rgba(27, 38, 59, 0.14);
+      border-bottom: none;
+      border-radius: 7px 7px 0 0;
+      font-size: 12.5px;
+    }
+    .km-cal-modes, .km-cal-zoom {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+    }
+    .km-cm-btn, .km-cal-zoom button {
+      background: #FFFFFF;
+      border: 1px solid rgba(27, 38, 59, 0.22);
+      border-radius: 5px;
+      color: #1B263B;
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 2px 9px;
+      cursor: pointer;
+      line-height: 1.35;
+    }
+    .km-cm-btn.is-active {
+      background: #1D3557;
+      border-color: #1D3557;
+      color: #FFFFFF;
+    }
+    .km-cm-addx.is-active { background: #C2410C; border-color: #C2410C; }
+    .km-cm-addy.is-active { background: #15803D; border-color: #15803D; }
+    .km-cz-pct {
+      min-width: 40px;
+      text-align: center;
+      font-size: 12px;
+      font-weight: 600;
+      color: #4A5568;
+    }
+    .km-cal-vp {
+      position: relative;
+      width: 100%;
+      max-height: 68vh;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      overflow: hidden;
+      background: #FFFFFF;
+      border: 1px solid rgba(27, 38, 59, 0.14);
+      border-radius: 0 0 7px 7px;
+      line-height: 0;
+      user-select: none;
+      cursor: default;
+    }
+    .km-cal-vp.is-zoomed { cursor: grab; }
+    .km-cal-vp.is-dragging { cursor: grabbing; }
+    .km-cal-vp.is-picking { cursor: crosshair; }
+    .km-cal-stage {
+      position: relative;
+      display: inline-block;
+      max-width: 100%;
+      transform-origin: 0 0;
+      will-change: transform;
+    }
+    .km-cal-img {
+      display: block;
+      max-width: 100%;
+      max-height: 68vh;
+      width: auto;
+      height: auto;
+      pointer-events: none;
+    }
+    .km-cal-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .km-cal-hud {
+      position: absolute;
+      bottom: 8px;
+      right: 10px;
+      background: rgba(27, 38, 59, 0.88);
+      color: #FFFFFF;
+      font-size: 12px;
+      line-height: 1.3;
+      padding: 4px 9px;
+      border-radius: 5px;
+      pointer-events: none;
+      font-variant-numeric: tabular-nums;
+    }
+    """
+    js_tpl = """
+    export default function(component) {
+      const { data, setTriggerValue, parentElement } = component;
+      if (!data) return;
+
+      const vp = parentElement.querySelector('.km-cal-vp');
+      const stage = parentElement.querySelector('.km-cal-stage');
+      const img = parentElement.querySelector('.km-cal-img');
+      const svg = parentElement.querySelector('.km-cal-svg');
+      const hud = parentElement.querySelector('.km-cal-hud');
+      const btnPan = parentElement.querySelector('.km-cm-pan');
+      const btnAddX = parentElement.querySelector('.km-cm-addx');
+      const btnAddY = parentElement.querySelector('.km-cm-addy');
+      const btnIn = parentElement.querySelector('.km-cz-in');
+      const btnOut = parentElement.querySelector('.km-cz-out');
+      const btnRst = parentElement.querySelector('.km-cz-rst');
+      const zPct = parentElement.querySelector('.km-cz-pct');
+      if (!vp || !stage || !img || !svg) return;
+
+      const SVG_NS = 'http://www.w3.org/2000/svg';
+      const mk = (tag, attrs) => {
+        const el = document.createElementNS(SVG_NS, tag);
+        for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+        return el;
+      };
+
+      const imgW = Number(data.img_w) || 1;
+      const imgH = Number(data.img_h) || 1;
+      if (img.getAttribute('data-img-sig') !== data.img_sig) {
+        img.src = data.img_uri;
+        img.setAttribute('data-img-sig', data.img_sig || '');
+      }
+      svg.setAttribute('viewBox', `0 0 ${imgW} ${imgH}`);
+
+      if (stage.getAttribute('data-sig') !== data.sig) {
+        while (svg.firstChild) svg.removeChild(svg.firstChild);
+        const fontPx = Math.max(10, Math.round(Math.min(imgW, imgH) / 56));
+        const dotR = Math.max(3.5, Math.min(imgW, imgH) / 140);
+        const padX = Math.max(4, fontPx * 0.35);
+        const padY = Math.max(2, fontPx * 0.22);
+
+        if (data.panel_box) {
+          const b = data.panel_box;
+          svg.appendChild(mk('rect', {
+            x: b.x1, y: b.y1, width: Math.max(0, b.x2 - b.x1), height: Math.max(0, b.y2 - b.y1),
+            fill: 'none', stroke: '#00B4D8', 'stroke-width': 1.4, 'stroke-dasharray': '4,4',
+            'vector-effect': 'non-scaling-stroke',
+          }));
+        }
+
+        const sy = Number(data.spine_y) || (0.72 * imgH);
+        const sx = Number(data.spine_x) || (0.14 * imgW);
+        const yTop = data.panel_box ? data.panel_box.y1 : Math.max(0, sy - 0.55 * imgH);
+        const xRight = data.panel_box ? data.panel_box.x2 : Math.min(imgW, sx + 0.78 * imgW);
+
+        const drawBadge = (cx, cy, text, strokeCol, fillCol, anchor) => {
+          const approxW = text.length * fontPx * 0.58 + padX * 2;
+          const approxH = fontPx + padY * 2;
+          let rx = cx - approxW / 2;
+          if (anchor === 'end') rx = cx - approxW;
+          else if (anchor === 'start') rx = cx;
+          rx = Math.max(2, Math.min(imgW - approxW - 2, rx));
+          const ry = Math.max(2, Math.min(imgH - approxH - 2, cy - approxH / 2));
+          svg.appendChild(mk('rect', {
+            x: rx, y: ry, width: approxW, height: approxH, rx: 3,
+            fill: fillCol, stroke: strokeCol, 'stroke-width': 1.1, 'vector-effect': 'non-scaling-stroke',
+          }));
+          const t = mk('text', {
+            x: rx + approxW / 2, y: ry + approxH / 2, fill: strokeCol,
+            'font-size': fontPx, 'font-weight': '700', 'font-family': 'system-ui, sans-serif',
+            'text-anchor': 'middle', 'dominant-baseline': 'central',
+          });
+          t.textContent = text;
+          svg.appendChild(t);
+        };
+
+        const xList = Array.isArray(data.x_ticks) ? data.x_ticks : [];
+        xList.forEach((tk, idx) => {
+          const col = tk.inlier ? '#EA580C' : '#94A3B8';
+          const bg = tk.inlier ? 'rgba(255,247,237,0.92)' : 'rgba(241,245,249,0.85)';
+          svg.appendChild(mk('line', {
+            x1: tk.px, x2: tk.px, y1: yTop, y2: sy,
+            stroke: col, 'stroke-width': 1.1, 'stroke-dasharray': '4,4', 'stroke-opacity': tk.inlier ? 0.65 : 0.45,
+            'vector-effect': 'non-scaling-stroke',
+          }));
+          svg.appendChild(mk('circle', {
+            cx: tk.px, cy: sy, r: dotR, fill: col, stroke: '#FFFFFF', 'stroke-width': 1.2,
+            'vector-effect': 'non-scaling-stroke',
+          }));
+          const dy = (idx % 2 === 0 ? 1 : 2.15) * (fontPx + 6);
+          drawBadge(tk.px, sy + dy, tk.label, col, bg, 'middle');
+        });
+
+        const yList = Array.isArray(data.y_ticks) ? data.y_ticks : [];
+        yList.forEach((tk) => {
+          const col = tk.inlier ? '#15803D' : '#94A3B8';
+          const bg = tk.inlier ? 'rgba(240,253,244,0.92)' : 'rgba(241,245,249,0.85)';
+          svg.appendChild(mk('line', {
+            x1: sx, x2: xRight, y1: tk.px, y2: tk.px,
+            stroke: col, 'stroke-width': 1.1, 'stroke-dasharray': '4,4', 'stroke-opacity': tk.inlier ? 0.65 : 0.45,
+            'vector-effect': 'non-scaling-stroke',
+          }));
+          svg.appendChild(mk('circle', {
+            cx: sx, cy: tk.px, r: dotR, fill: col, stroke: '#FFFFFF', 'stroke-width': 1.2,
+            'vector-effect': 'non-scaling-stroke',
+          }));
+          drawBadge(sx - 8, tk.px, tk.label, col, bg, 'end');
+        });
+
+        stage.setAttribute('data-sig', data.sig || '');
+      }
+
+      if (typeof vp._kmScale !== 'number') {
+        vp._kmScale = 1.0;
+        vp._kmTx = 0.0;
+        vp._kmTy = 0.0;
+        vp._kmMode = 'pan';
+      }
+
+      const updateModeUI = () => {
+        btnPan && btnPan.classList.toggle('is-active', vp._kmMode === 'pan');
+        btnAddX && btnAddX.classList.toggle('is-active', vp._kmMode === 'x');
+        btnAddY && btnAddY.classList.toggle('is-active', vp._kmMode === 'y');
+        vp.classList.toggle('is-picking', vp._kmMode !== 'pan');
+      };
+      updateModeUI();
+
+      const clampPan = () => {
+        const vw = stage.offsetWidth || vp.clientWidth || 1;
+        const vh = stage.offsetHeight || vp.clientHeight || 1;
+        if (vp._kmScale <= 1.001) {
+          vp._kmScale = 1.0;
+          vp._kmTx = 0.0;
+          vp._kmTy = 0.0;
+        } else {
+          vp._kmTx = Math.min(0, Math.max(vw - vw * vp._kmScale, vp._kmTx));
+          vp._kmTy = Math.min(0, Math.max(vh - vh * vp._kmScale, vp._kmTy));
+        }
+      };
+      const applyTransform = () => {
+        clampPan();
+        stage.style.transform = `translate(${vp._kmTx}px, ${vp._kmTy}px) scale(${vp._kmScale})`;
+        if (zPct) zPct.textContent = `${Math.round(vp._kmScale * 100)}%`;
+        vp.classList.toggle('is-zoomed', vp._kmScale > 1.001 && vp._kmMode === 'pan');
+      };
+      applyTransform();
+
+      const zoomAt = (factor, clientX, clientY) => {
+        const rect = stage.getBoundingClientRect();
+        const px = (clientX - rect.left) / Math.max(vp._kmScale, 1e-4);
+        const py = (clientY - rect.top) / Math.max(vp._kmScale, 1e-4);
+        const oldS = vp._kmScale;
+        const newS = Math.min(8.0, Math.max(1.0, oldS * factor));
+        if (Math.abs(newS - oldS) < 1e-4) return;
+        vp._kmTx += px * (oldS - newS);
+        vp._kmTy += py * (oldS - newS);
+        vp._kmScale = newS;
+        applyTransform();
+      };
+
+      const evToImg = (e) => {
+        const rect = img.getBoundingClientRect();
+        const fx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(rect.width, 1)));
+        const fy = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(rect.height, 1)));
+        return { x: Math.round(fx * imgW * 10) / 10, y: Math.round(fy * imgH * 10) / 10 };
+      };
+
+      let dragging = false, didDrag = false;
+      let startX = 0, startY = 0, baseTx = 0, baseTy = 0;
+
+      const onDown = (e) => {
+        const wantPan = (e.button === 1) || (e.button === 0 && (vp._kmMode === 'pan' || e.shiftKey));
+        if (!wantPan || vp._kmScale <= 1.001) return;
+        dragging = true; didDrag = false;
+        startX = e.clientX; startY = e.clientY;
+        baseTx = vp._kmTx; baseTy = vp._kmTy;
+        vp.classList.add('is-dragging');
+      };
+      const onMove = (e) => {
+        if (dragging) {
+          const dx = e.clientX - startX, dy = e.clientY - startY;
+          if (Math.hypot(dx, dy) > 3) didDrag = true;
+          vp._kmTx = baseTx + dx; vp._kmTy = baseTy + dy;
+          applyTransform();
+          return;
+        }
+        const pt = evToImg(e);
+        if (hud) {
+          if (vp._kmMode === 'x') hud.textContent = `Click X-tick mark · x = ${pt.x.toFixed(1)} px (y = ${pt.y.toFixed(1)})`;
+          else if (vp._kmMode === 'y') hud.textContent = `Click Y-tick mark · y = ${pt.y.toFixed(1)} px (x = ${pt.x.toFixed(1)})`;
+          else hud.textContent = `x = ${pt.x.toFixed(1)} px, y = ${pt.y.toFixed(1)} px · Ctrl+Scroll to zoom`;
+        }
+      };
+      const onWinMove = (e) => { if (dragging) onMove(e); };
+      const onUp = () => { if (!dragging) return; dragging = false; vp.classList.remove('is-dragging'); };
+      const onClick = (e) => {
+        if (didDrag || vp._kmMode === 'pan' || e.shiftKey) { didDrag = false; return; }
+        e.preventDefault();
+        const pt = evToImg(e);
+        const pxVal = vp._kmMode === 'x' ? pt.x : pt.y;
+        if (hud) hud.textContent = `Picked ${vp._kmMode.toUpperCase()}-tick at ${pxVal.toFixed(1)} px — enter value below!`;
+        setTriggerValue('picked_tick', { axis: vp._kmMode, px: pxVal, x: pt.x, y: pt.y, ts: Date.now() });
+      };
+      const onWheel = (e) => {
+        if (!e.ctrlKey && !e.metaKey) return;
+        e.preventDefault();
+        zoomAt(e.deltaY < 0 ? 1.2 : 1.0 / 1.2, e.clientX, e.clientY);
+      };
+
+      const setMode = (m) => () => { vp._kmMode = m; updateModeUI(); applyTransform(); };
+      const onIn = () => { const r = vp.getBoundingClientRect(); zoomAt(1.35, r.left + r.width / 2, r.top + r.height / 2); };
+      const onOut = () => { const r = vp.getBoundingClientRect(); zoomAt(1.0 / 1.35, r.left + r.width / 2, r.top + r.height / 2); };
+      const onRst = () => { vp._kmScale = 1.0; vp._kmTx = 0.0; vp._kmTy = 0.0; applyTransform(); };
+
+      vp.addEventListener('mousedown', onDown);
+      vp.addEventListener('mousemove', onMove);
+      window.addEventListener('mousemove', onWinMove);
+      window.addEventListener('mouseup', onUp);
+      vp.addEventListener('click', onClick);
+      vp.addEventListener('wheel', onWheel, { passive: false });
+      btnPan && btnPan.addEventListener('click', setMode('pan'));
+      btnAddX && btnAddX.addEventListener('click', setMode('x'));
+      btnAddY && btnAddY.addEventListener('click', setMode('y'));
+      btnIn && btnIn.addEventListener('click', onIn);
+      btnOut && btnOut.addEventListener('click', onOut);
+      btnRst && btnRst.addEventListener('click', onRst);
+
+      return () => {
+        vp.removeEventListener('mousedown', onDown);
+        vp.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mousemove', onWinMove);
+        window.removeEventListener('mouseup', onUp);
+        vp.removeEventListener('click', onClick);
+        vp.removeEventListener('wheel', onWheel);
+      };
+    }
+    """
+    _CAL_VIEWER_COMPONENT = st.components.v2.component(
+        "kmdigitize_cal_viewer",
+        html=html_tpl,
+        css=css_tpl,
+        js=js_tpl,
+    )
+    return _CAL_VIEWER_COMPONENT
+
+
+def _get_crop_picker_component() -> Any:
+    """Register a lightweight (~250 KB) PNG+SVG drag-box crop picker (replaces 21 MB Plotly go.Image)."""
+    global _CROP_PICKER_COMPONENT
+    import streamlit as st
+
+    mgr = st.components.v2.get_bidi_component_manager()
+    if _CROP_PICKER_COMPONENT is not None and mgr.get("kmdigitize_crop_picker") is not None:
+        return _CROP_PICKER_COMPONENT
+
+    html_tpl = """
+    <div class="km-crop-vp">
+      <div class="km-crop-stage">
+        <img class="km-crop-img" alt="Drag to select panel crop" draggable="false" />
+        <svg class="km-crop-svg" preserveAspectRatio="none"></svg>
+      </div>
+      <div class="km-crop-hud">Click and drag a box over a single KM panel (with axes &amp; risk table)</div>
+    </div>
+    """
+    css_tpl = """
+    .km-crop-vp {
+      position: relative;
+      width: 100%;
+      max-height: 68vh;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      overflow: hidden;
+      background: #FFFFFF;
+      border: 1px solid rgba(27, 38, 59, 0.16);
+      border-radius: 7px;
+      line-height: 0;
+      user-select: none;
+      cursor: crosshair;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    .km-crop-stage {
+      position: relative;
+      display: inline-block;
+      max-width: 100%;
+    }
+    .km-crop-img {
+      display: block;
+      max-width: 100%;
+      max-height: 68vh;
+      width: auto;
+      height: auto;
+      pointer-events: none;
+    }
+    .km-crop-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .km-crop-hud {
+      position: absolute;
+      top: 8px;
+      left: 8px;
+      background: rgba(27, 38, 59, 0.86);
+      color: #FFFFFF;
+      font-size: 12px;
+      line-height: 1.3;
+      padding: 4px 9px;
+      border-radius: 5px;
+      pointer-events: none;
+    }
+    """
+    js_tpl = """
+    export default function(component) {
+      const { data, setTriggerValue, parentElement } = component;
+      if (!data) return;
+      const vp = parentElement.querySelector('.km-crop-vp');
+      const img = parentElement.querySelector('.km-crop-img');
+      const svg = parentElement.querySelector('.km-crop-svg');
+      const hud = parentElement.querySelector('.km-crop-hud');
+      if (!vp || !img || !svg) return;
+
+      const imgW = Number(data.img_w) || 1;
+      const imgH = Number(data.img_h) || 1;
+      if (img.getAttribute('data-sig') !== data.img_sig) {
+        img.src = data.img_uri;
+        img.setAttribute('data-sig', data.img_sig || '');
+      }
+      svg.setAttribute('viewBox', `0 0 ${imgW} ${imgH}`);
+      while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+      const SVG_NS = 'http://www.w3.org/2000/svg';
+      const mk = (tag, attrs) => {
+        const el = document.createElementNS(SVG_NS, tag);
+        for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+        return el;
+      };
+
+      const evToFrac = (e) => {
+        const rect = img.getBoundingClientRect();
+        const fx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(rect.width, 1)));
+        const fy = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(rect.height, 1)));
+        return { fx, fy };
+      };
+
+      const drawBox = (fx1, fy1, fx2, fy2) => {
+        while (svg.firstChild) svg.removeChild(svg.firstChild);
+        const x1 = Math.min(fx1, fx2) * imgW, x2 = Math.max(fx1, fx2) * imgW;
+        const y1 = Math.min(fy1, fy2) * imgH, y2 = Math.max(fy1, fy2) * imgH;
+        const bw = x2 - x1, bh = y2 - y1;
+        if (bw < 2 || bh < 2) return;
+        // Darkened outer mask using evenodd path
+        const d = `M0,0 H${imgW} V${imgH} H0 Z M${x1},${y1} H${x2} V${y2} H${x1} Z`;
+        svg.appendChild(mk('path', { d, fill: 'rgba(15, 23, 42, 0.36)', 'fill-rule': 'evenodd' }));
+        svg.appendChild(mk('rect', {
+          x: x1, y: y1, width: bw, height: bh, fill: 'none',
+          stroke: '#00B4D8', 'stroke-width': 2.2, 'stroke-dasharray': '6,4',
+          'vector-effect': 'non-scaling-stroke',
+        }));
+        if (hud) hud.textContent = `Selection: ${Math.round(bw)} × ${Math.round(bh)} px — release to crop`;
+      };
+
+      let drawing = false;
+      let sFx = 0, sFy = 0, cFx = 0, cFy = 0;
+
+      const onDown = (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        const p = evToFrac(e);
+        drawing = true;
+        sFx = cFx = p.fx;
+        sFy = cFy = p.fy;
+      };
+      const onMove = (e) => {
+        if (!drawing) return;
+        const p = evToFrac(e);
+        cFx = p.fx; cFy = p.fy;
+        drawBox(sFx, sFy, cFx, cFy);
+      };
+      const onUp = () => {
+        if (!drawing) return;
+        drawing = false;
+        const x1 = Math.min(sFx, cFx), x2 = Math.max(sFx, cFx);
+        const y1 = Math.min(sFy, cFy), y2 = Math.max(sFy, cFy);
+        if ((x2 - x1) >= 0.03 && (y2 - y1) >= 0.03) {
+          setTriggerValue('crop_frac', {
+            x1: Math.round(x1 * 10000) / 10000,
+            y1: Math.round(y1 * 10000) / 10000,
+            x2: Math.round(x2 * 10000) / 10000,
+            y2: Math.round(y2 * 10000) / 10000,
+            ts: Date.now(),
+          });
+        } else {
+          while (svg.firstChild) svg.removeChild(svg.firstChild);
+          if (hud) hud.textContent = 'Drag a larger rectangle (at least 3% width/height) to crop';
+        }
+      };
+
+      vp.addEventListener('mousedown', onDown);
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      return () => {
+        vp.removeEventListener('mousedown', onDown);
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+    }
+    """
+    _CROP_PICKER_COMPONENT = st.components.v2.component(
+        "kmdigitize_crop_picker",
+        html=html_tpl,
+        css=css_tpl,
+        js=js_tpl,
+    )
+    return _CROP_PICKER_COMPONENT
 
 
 def _render_compact_summary_bar(state: DigitizationState, elapsed_s: float) -> str:
@@ -1738,10 +2704,15 @@ def run_streamlit_app() -> None:
     st.session_state.setdefault("km_pending_curve_edit", None)
     st.session_state.setdefault("km_ref_arm_id", None)
     st.session_state.setdefault("km_state_rev", 0)
+    st.session_state.setdefault("km_figure_nonce", 0)
+    st.session_state.setdefault("km_cal_edit_nonce", 0)
     st.session_state.setdefault("km_scan_candidates", None)
     st.session_state.setdefault("km_scan_meta", None)
     st.session_state.setdefault("km_scan_selected_id", None)
     st.session_state.setdefault("km_scan_sort", "page")
+    st.session_state.setdefault("km_cal_picked_tick", None)
+    st.session_state.setdefault("km_last_cal_pick_ts", None)
+    st.session_state.setdefault("km_last_crop_ts", None)
 
     def _bump_state_rev() -> None:
         st.session_state["km_state_rev"] = int(st.session_state.get("km_state_rev", 0)) + 1
@@ -1762,12 +2733,19 @@ def run_streamlit_app() -> None:
             "km_cached_qc_layers",
             "km_cached_qc_payload_rev",
             "km_cached_qc_payload",
+            "km_cached_cal_payload_rev",
+            "km_cached_cal_payload",
+            "km_cached_crop_uri_key",
+            "km_cached_crop_uri",
+            "km_cached_pdf_sig",
+            "km_cached_pdf_bytes",
             "km_cached_zip_rev",
             "km_cached_zip_bundle",
             "km_cached_seed_base_key",
             "km_cached_seed_base_rev",
             "km_cached_seed_base_img",
             "km_cached_seed_base_uri",
+            "km_cal_picked_tick",
         ):
             st.session_state.pop(k, None)
         st.session_state["km_crop_frac"] = None
@@ -1782,14 +2760,23 @@ def run_streamlit_app() -> None:
         st.session_state["km_pending_action"] = None
         st.session_state["km_ref_arm_id"] = None
         st.session_state["km_source_sig"] = None
+        st.session_state["km_figure_nonce"] = int(st.session_state.get("km_figure_nonce", 0)) + 1
         _clear_scan_state()
         _bump_state_rev()
         if reset_uploader:
             st.session_state["uploader_nonce"] += 1
 
     @st.cache_resource(show_spinner="Loading offline ONNX models...")
-    def _load_pipeline(weights_dir_str: str, _api_rev: int = 2) -> KMDigitizePipeline:
+    def _load_pipeline(weights_dir_str: str, _api_rev: int = 3) -> KMDigitizePipeline:
         return KMDigitizePipeline(weights_dir=Path(weights_dir_str))
+
+    @st.cache_data(show_spinner=False, max_entries=32)
+    def _cached_pdf_page_count(sig: str, _pdf_bytes: bytes) -> int:
+        return get_pdf_page_count(_pdf_bytes)
+
+    @st.cache_data(show_spinner=False, max_entries=24)
+    def _cached_pdf_preview(sig: str, page_idx: int, dpi: int, _pdf_bytes: bytes) -> tuple[Image.Image, int]:
+        return load_pdf_preview(_pdf_bytes, page_idx, dpi=dpi)
 
     is_busy = st.session_state.get("km_pending_action") is not None
 
@@ -1813,24 +2800,37 @@ def run_streamlit_app() -> None:
 
     # --- Sidebar: Models, Input Source, Statistical Options, & Primary Action ---
     with st.sidebar:
-        st.header("1. Local Models & Input")
-        weights_dir_str = st.text_input("ONNX Weights Directory", value="weights", disabled=is_busy)
+        st.header("1. Figure Input")
+        default_wdir = st.session_state.get("km_weights_dir_val", "weights")
+        s1_ok_def = (Path(default_wdir) / "stage1_layout.onnx").exists()
+        s3_ok_def = (Path(default_wdir) / "stage3_curves.onnx").exists()
+        with st.expander("Model Weights (Advanced)", expanded=not (s1_ok_def and s3_ok_def)):
+            weights_dir_str = st.text_input(
+                "ONNX Weights Directory",
+                value=default_wdir,
+                key="km_weights_dir_val",
+                disabled=is_busy,
+            )
         wdir = Path(weights_dir_str)
         s1_ok = (wdir / "stage1_layout.onnx").exists()
         s3_ok = (wdir / "stage3_curves.onnx").exists()
         if s1_ok and s3_ok:
-            st.success("Offline ONNX weights ready (Stage 1 + Stage 3)")
+            st.caption("● Offline ONNX models ready (Stage 1 + Stage 3)")
         else:
             st.error(
                 f"Missing ONNX weights in `{wdir}` — expected `stage1_layout.onnx` and `stage3_curves.onnx`."
             )
 
-        input_mode = st.radio(
-            "Figure Source",
-            ["Upload Image / PDF", "Local Benchmark Example"],
-            horizontal=True,
-            disabled=is_busy,
-        )
+        avail_examples = {k: v for k, v in LOCAL_EXAMPLES.items() if Path(v).exists()}
+        if avail_examples:
+            input_mode = st.radio(
+                "Figure Source",
+                ["Upload Image / PDF", "Local Benchmark Example"],
+                horizontal=True,
+                disabled=is_busy,
+            )
+        else:
+            input_mode = "Upload Image / PDF"
 
         source_bytes: Optional[bytes] = None
         source_name: Optional[str] = None
@@ -1852,23 +2852,29 @@ def run_streamlit_app() -> None:
                 h_dig = hashlib.md5(source_bytes[:65536]).hexdigest()[:12]
                 source_sig = f"upload:{source_name}:{len(source_bytes)}:{h_dig}"
         else:
-            avail_examples = {k: v for k, v in LOCAL_EXAMPLES.items() if Path(v).exists()}
-            if avail_examples:
-                chosen = st.selectbox(
-                    "Choose a local example",
-                    list(avail_examples.keys()),
-                    disabled=is_busy,
-                )
-                source_local_path = Path(avail_examples[chosen])
-                source_name = source_local_path.name
-                is_pdf = source_local_path.suffix.lower() == ".pdf"
-                source_sig = f"local:{source_local_path}"
-            else:
-                st.info("No local benchmark images found under `benchmarks/`. Switch to Upload mode.")
+            chosen = st.selectbox(
+                "Choose a local example",
+                list(avail_examples.keys()),
+                disabled=is_busy,
+            )
+            source_local_path = Path(avail_examples[chosen])
+            source_name = source_local_path.name
+            is_pdf = source_local_path.suffix.lower() == ".pdf"
+            source_sig = f"local:{source_local_path}"
 
         # Automatically clear stale digitization/crop/scan when switching to a brand-new figure
         if source_sig != st.session_state.get("km_source_sig"):
-            for k in ("km_state", "km_elapsed", "km_opts", "km_seed_feedback"):
+            for k in (
+                "km_state",
+                "km_elapsed",
+                "km_opts",
+                "km_seed_feedback",
+                "km_cal_picked_tick",
+                "km_cached_cal_payload_rev",
+                "km_cached_cal_payload",
+                "km_cached_crop_uri_key",
+                "km_cached_crop_uri",
+            ):
                 st.session_state.pop(k, None)
             st.session_state["km_crop_frac"] = None
             st.session_state["km_crop_nonce"] += 1
@@ -1881,6 +2887,7 @@ def run_streamlit_app() -> None:
             st.session_state["km_pdf_page"] = 0
             st.session_state["km_ref_arm_id"] = None
             st.session_state["km_source_sig"] = source_sig
+            st.session_state["km_figure_nonce"] = int(st.session_state.get("km_figure_nonce", 0)) + 1
             _clear_scan_state()
             _bump_state_rev()
 
@@ -1907,22 +2914,24 @@ def run_streamlit_app() -> None:
             else ("cuminc" if ct_choice == "Cumulative Incidence 1-S(t)" else None)
         )
 
-        # Load current preview image (handles PDF pages cleanly)
+        # Load current preview image (cached across reruns — zero redundant PDF reads/renders!)
         n_pdf_pages = 1
         raw_pdf_bytes: bytes = b""
         preview_img: Optional[Image.Image] = None
         if is_pdf:
             try:
-                raw_pdf_bytes = (
-                    source_bytes
-                    if source_bytes is not None
-                    else (source_local_path.read_bytes() if source_local_path else b"")
-                )
-                if raw_pdf_bytes:
-                    _, n_pdf_pages = load_pdf_preview(raw_pdf_bytes, 0, dpi=72)
+                if source_bytes is not None:
+                    raw_pdf_bytes = source_bytes
+                elif source_local_path is not None:
+                    if st.session_state.get("km_cached_pdf_sig") != source_sig:
+                        st.session_state["km_cached_pdf_bytes"] = source_local_path.read_bytes()
+                        st.session_state["km_cached_pdf_sig"] = source_sig
+                    raw_pdf_bytes = st.session_state.get("km_cached_pdf_bytes", b"")
+                if raw_pdf_bytes and source_sig:
+                    n_pdf_pages = _cached_pdf_page_count(source_sig, raw_pdf_bytes)
                     cur_p = int(np.clip(st.session_state["km_pdf_page"], 0, max(0, n_pdf_pages - 1)))
                     st.session_state["km_pdf_page"] = cur_p
-                    preview_img, _ = load_pdf_preview(raw_pdf_bytes, cur_p, dpi=150)
+                    preview_img, _ = _cached_pdf_preview(source_sig, cur_p, 150, raw_pdf_bytes)
             except Exception as exc:
                 st.error(f"Could not read PDF: {exc}")
         elif source_bytes is not None:
@@ -2422,27 +3431,39 @@ def run_streamlit_app() -> None:
                     "immediately to run on the whole image."
                 )
                 try:
-                    crop_fig = _make_clickable_plotly_image(
-                        preview_img,
-                        dragmode="select",
-                        grid_nx=36,
-                        grid_ny=26,
-                        max_height=560,
+                    crop_uri_key = (source_sig, int(st.session_state.get("km_pdf_page", 0)), preview_img.size)
+                    if st.session_state.get("km_cached_crop_uri_key") != crop_uri_key or "km_cached_crop_uri" not in st.session_state:
+                        st.session_state["km_cached_crop_uri"] = pil_to_png_data_uri(preview_img)
+                        st.session_state["km_cached_crop_uri_key"] = crop_uri_key
+
+                    def _on_crop_selected() -> None:
+                        cval = st.session_state.get("km_png_crop_picker")
+                        cf = cval.get("crop_frac") if isinstance(cval, dict) else getattr(cval, "crop_frac", None)
+                        if isinstance(cf, dict) and {"x1", "y1", "x2", "y2"}.issubset(cf.keys()):
+                            ts = cf.get("ts")
+                            if ts is not None and ts == st.session_state.get("km_last_crop_ts"):
+                                return
+                            st.session_state["km_last_crop_ts"] = ts
+                            st.session_state["km_crop_frac"] = (
+                                float(cf["x1"]),
+                                float(cf["y1"]),
+                                float(cf["x2"]),
+                                float(cf["y2"]),
+                            )
+                            st.session_state["km_crop_nonce"] += 1
+                            st.session_state.pop("km_state", None)
+
+                    crop_comp = _get_crop_picker_component()
+                    crop_comp(
+                        data={
+                            "img_uri": st.session_state["km_cached_crop_uri"],
+                            "img_sig": f"crop_{crop_uri_key}",
+                            "img_w": preview_img.width,
+                            "img_h": preview_img.height,
+                        },
+                        key="km_png_crop_picker",
+                        on_crop_frac_change=_on_crop_selected,
                     )
-                    crop_ev = st.plotly_chart(
-                        crop_fig,
-                        use_container_width=True,
-                        on_select="rerun",
-                        selection_mode="box",
-                        key=f"crop_selector_{st.session_state['km_crop_nonce']}",
-                        config={"displayModeBar": True, "modeBarButtonsToRemove": ["lasso2d", "autoScale2d"]},
-                    )
-                    new_crop = extract_box_crop_from_plotly_event(crop_ev, preview_img.width, preview_img.height)
-                    if new_crop is not None:
-                        st.session_state["km_crop_frac"] = new_crop
-                        st.session_state["km_crop_nonce"] += 1
-                        st.session_state.pop("km_state", None)
-                        st.rerun()
                 except Exception:
                     st.image(preview_img, caption=f"{source_name or 'Figure'} ({preview_img.width}×{preview_img.height} px)", use_container_width=True)
 
@@ -2482,10 +3503,13 @@ def run_streamlit_app() -> None:
         unsafe_allow_html=True,
     )
 
-    if state.needs_review or state.warnings:
-        with st.expander(f"Review Notices ({len(state.warnings)})", expanded=state.needs_review):
-            for w in state.warnings:
-                st.warning(w)
+    # Permanent container keeps DOM slot indices strictly stable when needs_review flips True <-> False
+    # (prevents active-tab resets, QC zoom resets, and stale widget-tree shifts!)
+    with st.container():
+        if state.needs_review or state.warnings:
+            with st.expander(f"Review Notices ({len(state.warnings)})", expanded=state.needs_review):
+                for w in state.warnings:
+                    st.warning(w)
 
     # Always-visible instant client-side PNG + SVG zoomable QC overlay (<1 ms layer toggles, 60 fps pan/zoom!)
     cur_rev = int(st.session_state.get("km_state_rev", 0))
@@ -2525,8 +3549,8 @@ def run_streamlit_app() -> None:
                 )
             st.image(cache_dict[layer_key], use_container_width=True)
         st.caption(
-            "**How to inspect this QC plot:** Scroll up (or click **+ / −**) to **zoom**, drag to **pan**, and double-click (or **Reset**) to return to 100%. "
-            "Toggling **Digitized curves**, **Reconstructed IPD**, **Censoring marks (+)**, **Panel box**, or **Legend** runs instantaneously in your browser at exact pixel scale."
+            "**How to inspect this QC plot:** Hold **Ctrl + Scroll** (or click **+ / −** or check **Wheel zoom**) to **zoom**, drag to **pan**, and double-click (or **Reset**) to return to 100%. "
+            "Hover anywhere for live **(t, S/F)** coordinates; click **↗/↙** to move the legend."
         )
 
     _qc_overlay_fragment()
@@ -2644,6 +3668,12 @@ def run_streamlit_app() -> None:
         st.session_state["km_pending_curve_edit"] = None
         st.rerun()
 
+    # Versioned widget prefix isolates form/data_editor state per figure without unmounting widgets during fragment reruns
+    src_hash = hashlib.md5(str(st.session_state.get("km_source_sig") or "mem").encode("utf-8")).hexdigest()[:6]
+    fig_nonce = int(st.session_state.get("km_figure_nonce", 0))
+    cal_nonce = int(st.session_state.get("km_cal_edit_nonce", 0))
+    w_pfx = f"{src_hash}_{fig_nonce}"
+
     # Five staged interactive tabs
     tab_arms, tab_rt, tab_axes, tab_seed, tab_results = st.tabs(
         [
@@ -2672,7 +3702,7 @@ def run_streamlit_app() -> None:
                 n0 = state.risk_table.n_risk_matrix[r_idx][0] if state.risk_table.n_risk_matrix[r_idx] else None
                 rt_options.append((r_idx, f"Row {r_idx + 1}: {r_lbl} (n₀={n0})"))
 
-        with st.form("arms_edit_form"):
+        with st.form(f"arms_edit_form_{w_pfx}"):
             new_labels: dict[int, str] = {}
             new_mapping: dict[int, Optional[int]] = {}
             new_n_overrides: dict[int, int] = {}
@@ -2685,7 +3715,7 @@ def run_streamlit_app() -> None:
                 color_hex = OVERLAY_PALETTE[idx % len(OVERLAY_PALETTE)]
 
                 col_keep, col_chip, col_lbl, col_row, col_n = st.columns([0.6, 0.45, 2.2, 2.5, 1.25])
-                keep_arm = col_keep.checkbox("Keep", value=True, key=f"keep_arm_{arm.arm_id}")
+                keep_arm = col_keep.checkbox("Keep", value=True, key=f"keep_arm_{w_pfx}_{arm.arm_id}")
                 col_chip.markdown(
                     f"<div style='width:22px;height:22px;border-radius:4px;background:{color_hex};margin-top:28px;border:1px solid #333;'></div>",
                     unsafe_allow_html=True,
@@ -2693,7 +3723,7 @@ def run_streamlit_app() -> None:
                 lbl_val = col_lbl.text_input(
                     f"Arm {arm.arm_id + 1} Label",
                     value=cur_lbl,
-                    key=f"lbl_arm_{arm.arm_id}",
+                    key=f"lbl_arm_{w_pfx}_{arm.arm_id}",
                 )
                 opt_labels = [o[1] for o in rt_options]
                 opt_keys = [o[0] for o in rt_options]
@@ -2702,7 +3732,7 @@ def run_streamlit_app() -> None:
                     f"Matched Risk Row ({m.match_reason if m else 'none'})",
                     options=opt_labels,
                     index=default_opt_idx,
-                    key=f"row_arm_{arm.arm_id}",
+                    key=f"row_arm_{w_pfx}_{arm.arm_id}",
                 )
                 chosen_row_idx = opt_keys[opt_labels.index(chosen_opt)]
 
@@ -2713,7 +3743,7 @@ def run_streamlit_app() -> None:
                     max_value=500000,
                     value=int(cur_n),
                     step=1,
-                    key=f"n_arm_{arm.arm_id}",
+                    key=f"n_arm_{w_pfx}_{arm.arm_id}",
                 )
 
                 if not keep_arm:
@@ -2767,18 +3797,51 @@ def run_streamlit_app() -> None:
             "Curve Type",
             options=["survival", "cuminc"],
             index=0 if state.curve_type == "survival" else 1,
+            key=f"rt_ct_{w_pfx}",
         )
-        edit_start = col_m2.number_input("Start Time (t₀)", value=float(state.start_time), step=1.0)
+        edit_start = col_m2.number_input(
+            "Start Time (t₀)",
+            value=float(state.start_time),
+            step=1.0,
+            key=f"rt_start_{w_pfx}",
+        )
         tp_str = col_m3.text_input(
             "Risk-Table Timepoints (comma-separated)",
             value=", ".join(f"{t:g}" for t in rt_tps),
+            key=f"rt_tps_{w_pfx}",
         )
+
+        opt_r1, opt_r2 = st.columns([2.2, 2.0])
+        edit_use_cens = opt_r1.checkbox(
+            "Use detected censoring marks (+) in Stage 4 IPD",
+            value=bool(state.use_censoring_ticks),
+            key=f"rt_use_cens_{w_pfx}",
+            help="Uncheck if noisy gridlines or dense symbols produced spurious censoring ticks on this figure.",
+        )
+        has_aux_mat = state.risk_table is not None and state.risk_table.aux_matrix is not None
+        edit_aux_kind: Optional[str] = state.risk_table.aux_kind if state.risk_table is not None else None
+        if has_aux_mat:
+            aux_opts = [
+                (None, "Ignore parenthetical counts"),
+                ("cumevents", "Cumulative Events — e.g. at risk (events)"),
+                ("cumcensor", "Cumulative Censored — e.g. at risk (censored)"),
+            ]
+            aux_keys = [o[0] for o in aux_opts]
+            aux_lbls = [o[1] for o in aux_opts]
+            cur_aux_i = aux_keys.index(edit_aux_kind) if edit_aux_kind in aux_keys else 0
+            chosen_aux_lbl = opt_r2.selectbox(
+                "Parenthetical numbers in risk table",
+                options=aux_lbls,
+                index=cur_aux_i,
+                key=f"rt_aux_kind_{w_pfx}",
+            )
+            edit_aux_kind = aux_keys[aux_lbls.index(chosen_aux_lbl)]
 
         edited_rt_df = st.data_editor(
             rt_df,
             num_rows="dynamic",
             use_container_width=True,
-            key="rt_data_editor",
+            key=f"rt_data_editor_{w_pfx}",
         )
         if st.button("Apply Risk Table & Mode Edits (<1s)", type="primary", disabled=is_busy):
             try:
@@ -2787,12 +3850,22 @@ def run_streamlit_app() -> None:
                 st.error("Timepoints must be comma-separated numbers.")
                 st.stop()
             new_rt = dataframe_to_risk_table(edited_rt_df, parsed_tps)
+            if new_rt is not None and state.risk_table is not None:
+                if state.risk_table.aux_matrix is not None and len(state.risk_table.aux_matrix) == len(new_rt.n_risk_matrix):
+                    new_rt.aux_matrix = state.risk_table.aux_matrix
+                    new_rt.aux_kind = edit_aux_kind  # type: ignore[assignment]
+                if (
+                    state.risk_table.interval_events_matrix is not None
+                    and len(state.risk_table.interval_events_matrix) == len(new_rt.n_risk_matrix)
+                ):
+                    new_rt.interval_events_matrix = state.risk_table.interval_events_matrix
             t_ed = time.perf_counter()
             pipe.recompute_from_edits(
                 state,
                 risk_table=new_rt,
                 curve_type=edit_ct,  # type: ignore[arg-type]
                 start_time=float(edit_start),
+                use_censoring_ticks=bool(edit_use_cens),
                 ref_arm_id=st.session_state.get("km_ref_arm_id"),
                 compare_guyot=bool(opts.get("compare_guyot", False)),
                 run_ensemble=bool(opts.get("run_ensemble", False)),
@@ -2804,29 +3877,103 @@ def run_streamlit_app() -> None:
             st.rerun()
 
     # ------------------------------------------------------------------
-    # TAB 3: Visual Axis Calibration Check & Editor (Pan-first & Zoomable!)
+    # TAB 3: Visual Axis Calibration Check & Editor (Lightweight PNG+SVG + Click-to-Add Tick!)
     # ------------------------------------------------------------------
     with tab_axes:
         st.subheader("Visual Axis Calibration Check & Editor")
         st.markdown(
-            "1. **Pan & zoom:** Drag to **pan** around the plot, scroll (or use **+ / −** in the top-right toolbar) to **zoom in**, and double-click to reset. "
-            "Orange dots + boxed labels show **X-ticks** and green dots + boxed labels show **Y-ticks** with their exact pixel coordinates.\n"
-            "2. **Fix an OCR misread:** Change the **`value`** cell in the table (leave **`px`** unchanged).\n"
-            "3. **Add or remove a tick:** Delete a bad row, or hover over a missing tick mark to read its exact `(x, y)` pixel coordinate and add a row, then click **Recalibrate Axes & Recompute**."
+            "1. **Inspect ticks:** Orange markers show **X-ticks** and green markers show **Y-ticks** (grey = rejected OCR outlier). Hold **Ctrl+Scroll** (or click **+ / −**) to zoom.\n"
+            "2. **Click to add a missing tick:** Select **+ Click to Add X-Tick** or **+ Click to Add Y-Tick**, click directly on the tick mark, enter its numeric value below, and click **Add Tick**.\n"
+            "3. **Fix or remove any tick:** Edit values directly in the tables below, then click **Recalibrate Axes & Recompute**."
         )
+        if (
+            st.session_state.get("km_cached_cal_payload_rev") != cur_rev
+            or "km_cached_cal_payload" not in st.session_state
+        ):
+            qc_cached = st.session_state.get("km_cached_qc_payload")
+            reuse_uri = (
+                qc_cached.get("img_uri")
+                if (isinstance(qc_cached, dict) and st.session_state.get("km_cached_qc_payload_rev") == cur_rev)
+                else None
+            )
+            st.session_state["km_cached_cal_payload"] = build_calibration_viewer_payload(
+                state, state_rev=cur_rev, cached_img_uri=reuse_uri
+            )
+            st.session_state["km_cached_cal_payload_rev"] = cur_rev
+        cal_payload = st.session_state["km_cached_cal_payload"]
+
+        def _on_cal_tick_picked() -> None:
+            cv = st.session_state.get("km_instant_cal_viewer")
+            pk = cv.get("picked_tick") if isinstance(cv, dict) else getattr(cv, "picked_tick", None)
+            if isinstance(pk, dict) and "axis" in pk and "px" in pk:
+                ts = pk.get("ts")
+                if ts is not None and ts == st.session_state.get("km_last_cal_pick_ts"):
+                    return
+                st.session_state["km_last_cal_pick_ts"] = ts
+                st.session_state["km_cal_picked_tick"] = {
+                    "axis": str(pk["axis"]),
+                    "px": float(pk["px"]),
+                }
+
         try:
-            cal_fig = build_calibration_plotly_figure(state)
-            st.plotly_chart(
-                cal_fig,
-                use_container_width=True,
-                config={
-                    "scrollZoom": True,
-                    "displayModeBar": True,
-                    "modeBarButtonsToRemove": ["zoom2d", "select2d", "lasso2d", "autoScale2d", "toImage"],
-                },
+            cal_comp = _get_calibration_viewer_component()
+            cal_comp(
+                data=cal_payload,
+                key="km_instant_cal_viewer",
+                on_picked_tick_change=_on_cal_tick_picked,
             )
         except Exception:
             st.image(render_calibration_overlay(state), use_container_width=True)
+
+        picked_tk = st.session_state.get("km_cal_picked_tick")
+        if isinstance(picked_tk, dict):
+            pk_axis = str(picked_tk["axis"]).upper()
+            pk_px = float(picked_tk["px"])
+            qa1, qa2, qa3, qa4 = st.columns([2.2, 1.5, 1.3, 1.0])
+            qa1.info(f"Picked **{pk_axis}-tick** at **`{pk_px:.1f} px`** — enter its axis label value:")
+            pk_val_str = qa2.text_input(
+                f"{pk_axis}-tick value (e.g. 12 or 50)",
+                value="",
+                key=f"cal_quick_val_{w_pfx}_{pk_axis}_{pk_px:.1f}",
+            )
+            qa3.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+            qa4.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
+            if qa3.button("Add Tick & Recalibrate", type="primary", use_container_width=True, disabled=is_busy):
+                parsed_v, has_pct = parse_tick_number(pk_val_str)
+                if parsed_v is None:
+                    st.error("Enter a valid number (e.g. `0`, `12`, `50`, or `0.5`).")
+                else:
+                    new_obs = TickObservation(
+                        px=pk_px,
+                        raw_text=pk_val_str.strip(),
+                        parsed_value=float(parsed_v),
+                        has_percent=bool(has_pct),
+                    )
+                    upd_x = list(state.x_ticks_obs)
+                    upd_y = list(state.y_ticks_obs)
+                    if pk_axis == "X":
+                        upd_x.append(new_obs)
+                    else:
+                        upd_y.append(new_obs)
+                    st.session_state["km_cal_picked_tick"] = None
+                    t_ed = time.perf_counter()
+                    pipe.recompute_from_edits(
+                        state,
+                        x_ticks_obs=upd_x,
+                        y_ticks_obs=upd_y,
+                        ref_arm_id=st.session_state.get("km_ref_arm_id"),
+                        compare_guyot=bool(opts.get("compare_guyot", False)),
+                        run_ensemble=bool(opts.get("run_ensemble", False)),
+                        ensemble_samples=int(opts.get("ensemble_samples", 25)),
+                        landmark_times=opts.get("landmark_times"),
+                    )
+                    st.session_state["km_cal_edit_nonce"] = cal_nonce + 1
+                    _bump_state_rev()
+                    st.session_state["km_elapsed"] = time.perf_counter() - t_ed
+                    st.rerun()
+            if qa4.button("Cancel", use_container_width=True):
+                st.session_state["km_cal_picked_tick"] = None
+                st.rerun()
 
         if cal is not None:
             st.caption(
@@ -2842,7 +3989,7 @@ def run_streamlit_app() -> None:
                 ticks_to_dataframe(state.x_ticks_obs),
                 num_rows="dynamic",
                 use_container_width=True,
-                key="x_ticks_editor",
+                key=f"x_ticks_editor_{w_pfx}_{cal_nonce}",
             )
         with col_ax2:
             st.markdown("**Y-Axis Ticks (Survival / Incidence)**")
@@ -2850,7 +3997,7 @@ def run_streamlit_app() -> None:
                 ticks_to_dataframe(state.y_ticks_obs),
                 num_rows="dynamic",
                 use_container_width=True,
-                key="y_ticks_editor",
+                key=f"y_ticks_editor_{w_pfx}_{cal_nonce}",
             )
         if st.button("Recalibrate Axes & Recompute (<1s)", type="primary", disabled=is_busy):
             new_x = dataframe_to_ticks(x_df)
@@ -3026,6 +4173,7 @@ def run_streamlit_app() -> None:
                         "img_sig": f"rev_{cur_rev}_arm_{focus_arm_id}",
                         "img_w": img_w,
                         "img_h": img_h,
+                        "curve_type": state.curve_type,
                         "pins": [{"x": p[0], "y": p[1]} for p in cur_pins],
                     },
                     key="km_curve_pin_picker",
@@ -3170,17 +4318,33 @@ def run_streamlit_app() -> None:
                 opts["landmark_str"] = new_lm_str.strip()
                 st.session_state["km_opts"] = opts
                 t_lm = time.perf_counter()
-                pipe.run_stage4(
-                    state,
-                    compare_guyot=bool(opts.get("compare_guyot", False)),
-                    run_ensemble=bool(opts.get("run_ensemble", False)),
-                    ensemble_samples=int(opts.get("ensemble_samples", 25)),
-                    landmark_times=parsed_lms,
-                    ref_arm_id=st.session_state.get("km_ref_arm_id"),
-                )
+                if state.ipd_constrained is not None:
+                    pipe.recompute_summaries_only(
+                        state,
+                        landmark_times=parsed_lms,
+                        ref_arm_id=st.session_state.get("km_ref_arm_id"),
+                    )
+                else:
+                    pipe.run_stage4(
+                        state,
+                        compare_guyot=bool(opts.get("compare_guyot", False)),
+                        run_ensemble=bool(opts.get("run_ensemble", False)),
+                        ensemble_samples=int(opts.get("ensemble_samples", 25)),
+                        landmark_times=parsed_lms,
+                        ref_arm_id=st.session_state.get("km_ref_arm_id"),
+                    )
                 st.session_state["km_elapsed"] = time.perf_counter() - t_lm
                 _bump_state_rev()
                 st.rerun()
+
+        is_cuminc = state.curve_type == "cuminc"
+        prob_sym = "F" if is_cuminc else "S"
+        if is_cuminc:
+            st.info(
+                "**Cumulative Incidence mode (`F(t) = 1 − S(t)`):** Landmark values below are shown as cumulative incidence `F(t)`. "
+                "Reconstructed IPD treats the curve as a 1-minus-Kaplan–Meier event curve; on competing-risks Aalen–Johansen CIF plots, "
+                "this approximates competing events as independent censoring — interpret hazard ratios with caution."
+            )
 
         if state.direct_curve_summaries:
             st.markdown("**Direct Digitized Curve Summaries** *(computed directly from step curves across shared timepoints; no N required)*")
@@ -3188,11 +4352,12 @@ def run_streamlit_app() -> None:
             for ds in state.direct_curve_summaries:
                 row: dict[str, Any] = {
                     "Arm": ds.arm_label,
-                    "Median S(t)": "NR" if ds.median is None else f"{ds.median:.2f}",
+                    f"Median {prob_sym}(t)": "NR" if ds.median is None else f"{ds.median:.2f}",
                     f"RMST (τ={ds.rmst_tau:.1f})": f"{ds.rmst:.2f}",
                 }
                 for lt, lv in sorted(ds.landmarks.items()):
-                    row[f"S({lt:g})"] = f"{lv * 100.0:.1f}%"
+                    disp_v = (1.0 - lv) if is_cuminc else lv
+                    row[f"{prob_sym}({lt:g})"] = f"{disp_v * 100.0:.1f}%"
                 dir_rows.append(row)
             st.dataframe(pd.DataFrame(dir_rows), use_container_width=True, hide_index=True)
 
@@ -3205,18 +4370,22 @@ def run_streamlit_app() -> None:
                 med_str = "NR" if s.median is None else f"{s.median:.2f}"
                 ci_lo = "NR" if s.median_ci_lower is None else f"{s.median_ci_lower:.2f}"
                 ci_hi = "NR" if s.median_ci_upper is None else f"{s.median_ci_upper:.2f}"
-                ipd_rows.append(
-                    {
-                        "Arm": s.arm_label,
-                        "N": s.n,
-                        "Events": s.events,
-                        "Censored": s.censored,
-                        "Median S(t) (95% CI)": f"{med_str} ({ci_lo}–{ci_hi})",
-                        f"RMST (τ={s.rmst_tau:.1f})": round(s.rmst, 2),
-                        "Reconstructed IPD MAE": round(km_mae, 4),
-                        "Risk-Table MAE": "—" if rt_mae is None else round(rt_mae, 2),
-                    }
-                )
+                irow: dict[str, Any] = {
+                    "Arm": s.arm_label,
+                    "N": s.n,
+                    "Events": s.events,
+                    "Censored": s.censored,
+                    f"Median {prob_sym}(t) (95% CI)": f"{med_str} ({ci_lo}–{ci_hi})",
+                    f"RMST (τ={s.rmst_tau:.1f})": round(s.rmst, 2),
+                }
+                for lt, (sv, slo, shi) in sorted(s.landmarks.items()):
+                    est = (1.0 - sv) if is_cuminc else sv
+                    lo_v = (1.0 - shi) if is_cuminc else slo
+                    hi_v = (1.0 - slo) if is_cuminc else shi
+                    irow[f"{prob_sym}({lt:g}) (95% CI)"] = f"{est * 100.0:.1f}% ({lo_v * 100.0:.1f}–{hi_v * 100.0:.1f}%)"
+                irow["Reconstructed IPD MAE"] = round(km_mae, 4)
+                irow["Risk-Table MAE"] = "—" if rt_mae is None else round(rt_mae, 2)
+                ipd_rows.append(irow)
             st.dataframe(pd.DataFrame(ipd_rows), use_container_width=True, hide_index=True)
         else:
             st.info(
@@ -3292,7 +4461,7 @@ def run_streamlit_app() -> None:
         cur_ens = bool(opts.get("run_ensemble", False))
         cur_draws = int(opts.get("ensemble_samples", 25))
 
-        opt_c1, opt_c2, opt_c3 = st.columns([1.8, 2.0, 1.5])
+        opt_c1, opt_c2, opt_c3, opt_c4 = st.columns([1.7, 1.9, 1.4, 0.9])
         want_guyot = opt_c1.checkbox(
             "Compare side-by-side with Guyot (2012)",
             value=cur_guyot,
@@ -3309,7 +4478,7 @@ def run_streamlit_app() -> None:
                 "Because exact censoring times between risk-table columns are not uniquely identifiable from a published "
                 "KM plot, this generates multiple plausible IPD datasets (jittering digitization uncertainty via unbiased "
                 "Pool Adjacent Violators isotonic projection, PAVA) and reports empirical 5th–95th percentile intervals "
-                "for Median S(t) and RMST."
+                "for Median, RMST, and Cox Hazard Ratios."
             ),
         )
         want_draws = (
@@ -3327,22 +4496,34 @@ def run_streamlit_app() -> None:
             if want_ens
             else cur_draws
         )
+        apply_draws = False
+        if want_ens and want_draws != cur_draws:
+            opt_c4.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
+            apply_draws = opt_c4.button(
+                "Update Draws",
+                type="primary",
+                use_container_width=True,
+                disabled=is_busy,
+                key=f"res_apply_draws_{cur_rev}",
+            )
 
         need_guyot_run = has_ipd_arms and want_guyot and (not cur_guyot or not state.arm_results_guyot)
         need_guyot_clear = (not want_guyot) and (cur_guyot or bool(state.arm_results_guyot))
         need_ens_run = has_ipd_arms and want_ens and (
-            not cur_ens or not state.ensemble_results or want_draws != cur_draws
+            (not cur_ens or not state.ensemble_results) or apply_draws
         )
         need_ens_clear = (not want_ens) and (cur_ens or bool(state.ensemble_results))
 
         if need_guyot_run or need_guyot_clear or need_ens_run or need_ens_clear:
             opts["compare_guyot"] = bool(want_guyot)
             opts["run_ensemble"] = bool(want_ens)
-            opts["ensemble_samples"] = int(want_draws)
+            if apply_draws or not cur_ens:
+                opts["ensemble_samples"] = int(want_draws)
             st.session_state["km_opts"] = opts
             if need_guyot_run or need_ens_run:
+                run_draws = int(opts.get("ensemble_samples", cur_draws))
                 spin_msg = (
-                    f"Running PAVA admissible ensemble ({want_draws} draws)..."
+                    f"Running PAVA admissible ensemble ({run_draws} draws)..."
                     if need_ens_run
                     else "Running Guyot (2012) comparison..."
                 )
@@ -3352,7 +4533,7 @@ def run_streamlit_app() -> None:
                         state,
                         compare_guyot=bool(want_guyot),
                         run_ensemble=bool(want_ens),
-                        ensemble_samples=int(want_draws),
+                        ensemble_samples=run_draws,
                         landmark_times=opts.get("landmark_times"),
                         ref_arm_id=st.session_state.get("km_ref_arm_id"),
                     )
@@ -3363,6 +4544,7 @@ def run_streamlit_app() -> None:
                     state.ipd_guyot = None
                 if need_ens_clear:
                     state.ensemble_results = {}
+                    state.ensemble_pairwise_hrs = []
             _bump_state_rev()
             st.rerun()
 
@@ -3392,12 +4574,31 @@ def run_streamlit_app() -> None:
                 e_rows.append(
                     {
                         "Arm": lbl,
-                        "Median S(t) p50 [p05–p95]": f"{m50} [{m05}–{m95}]",
+                        f"Median {prob_sym}(t) p50 [p05–p95]": f"{m50} [{m05}–{m95}]",
                         "RMST p50 [p05–p95]": f"{ens.rmst_p50:.2f} [{ens.rmst_p05:.2f}–{ens.rmst_p95:.2f}]",
                         "Exact RT Match": ens.exact_risk_table_match,
                     }
                 )
             st.dataframe(pd.DataFrame(e_rows), use_container_width=True, hide_index=True)
+
+            if state.ensemble_pairwise_hrs:
+                st.markdown("**PAVA Ensemble Pairwise Hazard Ratio Uncertainty**")
+                ehr_rows = [
+                    {
+                        "Contrast (Arm vs Ref)": f"{e.comp_arm_label} vs {e.ref_arm_label}",
+                        "Reference Arm": e.ref_arm_label,
+                        "Ensemble Cox HR p50 [p05–p95]": (
+                            f"{e.hr_p50:.2f} [{e.hr_p05:.2f}–{e.hr_p95:.2f}]"
+                            if np.isfinite(e.hr_p50)
+                            else "—"
+                        ),
+                        "log-HR SD (digitization/censoring)": (
+                            f"{e.log_hr_std:.4f}" if np.isfinite(e.log_hr_std) else "—"
+                        ),
+                    }
+                    for e in state.ensemble_pairwise_hrs
+                ]
+                st.dataframe(pd.DataFrame(ehr_rows), use_container_width=True, hide_index=True)
 
         st.divider()
         st.subheader("Offline Downloads")

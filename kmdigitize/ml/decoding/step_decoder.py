@@ -141,6 +141,9 @@ def decode_monotonic_step_curve(
     # For cuminc (image y decreases upward): y_t <= y_{t-1} (suffix min from y..H-1)
     dp_prev = nll[:, x0].copy()
     backptr = np.zeros((span_w, H), dtype=np.int32)
+    idx_arr = np.arange(H, dtype=np.int32)
+    is_new_buf = np.empty(H, dtype=bool)
+    is_new_buf[0] = True
 
     for offset in range(1, span_w):
         col = x0 + offset
@@ -149,34 +152,23 @@ def decode_monotonic_step_curve(
         # Option A: stay at exact same height y (0 transition cost -> crisp flat plateau!)
         stay_cost = dp_prev
 
-        # Option B: monotonic jump from strictly earlier valid state + jump_pen
+        # Option B: monotonic jump from strictly earlier valid state + jump_pen (vectorized exact prefix/suffix argmin)
         if curve_type == "survival":
-            # Best previous height <= y
             best_prev_val = np.minimum.accumulate(dp_prev)
-            best_prev_idx = np.zeros(H, dtype=np.int32)
-            cur_min = dp_prev[0]
-            cur_idx = 0
-            for y in range(H):
-                if dp_prev[y] < cur_min:
-                    cur_min = dp_prev[y]
-                    cur_idx = y
-                best_prev_idx[y] = cur_idx
+            is_new_buf[1:] = dp_prev[1:] < best_prev_val[:-1]
+            best_prev_idx = np.maximum.accumulate(np.where(is_new_buf, idx_arr, 0))
         else:
-            # Best previous height >= y (suffix minimum)
-            best_prev_val = np.minimum.accumulate(dp_prev[::-1])[::-1]
-            best_prev_idx = np.zeros(H, dtype=np.int32)
-            cur_min = dp_prev[H - 1]
-            cur_idx = H - 1
-            for y in range(H - 1, -1, -1):
-                if dp_prev[y] < cur_min:
-                    cur_min = dp_prev[y]
-                    cur_idx = y
-                best_prev_idx[y] = cur_idx
+            dp_rev = dp_prev[::-1]
+            rev_min = np.minimum.accumulate(dp_rev)
+            is_new_buf[1:] = dp_rev[1:] < rev_min[:-1]
+            rev_arg = np.maximum.accumulate(np.where(is_new_buf, idx_arr, 0))
+            best_prev_val = rev_min[::-1]
+            best_prev_idx = (H - 1) - rev_arg[::-1]
 
         jump_cost = best_prev_val + jump_pen
         take_stay = stay_cost <= jump_cost
         dp_cur = nll[:, col] + np.where(take_stay, stay_cost, jump_cost)
-        backptr[offset] = np.where(take_stay, np.arange(H, dtype=np.int32), best_prev_idx)
+        backptr[offset] = np.where(take_stay, idx_arr, best_prev_idx)
         dp_prev = dp_cur
 
     # Backtrack optimal monotonic integer trajectory

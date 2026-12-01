@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Literal, Optional
 
 import numpy as np
 
@@ -42,6 +42,7 @@ class ParsedRiskTable:
     row_labels: list[str]
     n_risk_matrix: list[list[Optional[int]]]
     aux_matrix: Optional[list[list[Optional[int]]]] = None
+    aux_kind: Optional[Literal["cumevents", "cumcensor"]] = None
     interval_events_matrix: Optional[list[list[Optional[int]]]] = None
     warnings: list[str] = field(default_factory=list)
 
@@ -106,13 +107,23 @@ def parse_risk_table_tokens(
             row_clusters[-1].append(tok)
 
     risk_header_re = re.compile(
-        r"(no\.?\s*at\s*risk|numbers?\s+at\s+risk|patients?\s+at\s+risk|subjects?\s+at\s+risk|\bat\s+risk\b)",
+        r"(no\.?\s*at\s*risk|numbers?\s+at\s+risk|patients?\s+at\s+risk|subjects?\s+at\s+risk|"
+        r"no\.?\s*of\s*patients?\b|\bat\s+risk\b)",
         re.IGNORECASE,
     )
     stop_section_re = re.compile(
         r"(no\.?\s*of\s*(events?|censored)|numbers?\s+of\s*(events?|censored)|cumulative\s+(events?|censored|incidence))",
         re.IGNORECASE,
     )
+    aux_censor_re = re.compile(
+        r"\b(cens(?:ored|oring|\.)?|lost\s+to\s+follow|withdr(?:awn|awal))\b",
+        re.IGNORECASE,
+    )
+    aux_event_re = re.compile(
+        r"\b(events?|deaths?|fail(?:ures?)?|prog(?:ress(?:ion|ed))?|relaps(?:e|es)|inciden(?:ce|t))\b",
+        re.IGNORECASE,
+    )
+    header_texts: list[str] = []
 
     # Ensure ticks are sorted left-to-right
     order_t = np.argsort(np.asarray(tick_x_positions, dtype=np.float64))
@@ -123,6 +134,7 @@ def parse_risk_table_tokens(
 
     row_labels: list[str] = []
     row_ys: list[float] = []
+    last_label_y: Optional[float] = None
     n_risk_matrix: list[list[Optional[int]]] = []
     aux_matrix: list[list[Optional[int]]] = []
     iv_matrix: list[list[Optional[int]]] = []
@@ -146,6 +158,7 @@ def parse_risk_table_tokens(
         in_table_tokens = [t for t in cluster if t.cx >= panel_left_x - col_spacing * 0.35]
         n_int_cells = sum(1 for t in in_table_tokens if parse_risk_cell(t.text)[0] is not None)
         if risk_header_re.search(row_text) and n_int_cells == 0:
+            header_texts.append(row_text)
             continue
 
         # Reject non-risk decimal rows (e.g., landmark survival/incidence % tables like '27.3  51.8  57.8')
@@ -208,16 +221,18 @@ def parse_risk_table_tokens(
                 row_aux[col_i] = aux_v
                 any_aux = True
 
-        # Handle label-only rows (wrapped multi-line arm labels): attach to previous or next numeric row!
+        # Handle label-only rows (wrapped multi-line arm labels): chain arbitrary continuation lines below
+        # the current arm row via `last_label_y`, or buffer preceding lines in `pending_label_parts`!
         if all(v is None for v in row_nr):
             if label_parts:
                 frag = " ".join(label_parts).strip()
-                if row_ys and (row_cy - row_ys[-1]) <= 2.4 * eff_tol:
-                    # Continuation line directly beneath previous arm label
+                if last_label_y is not None and (row_cy - last_label_y) <= 2.5 * eff_tol:
+                    # Continuation line directly beneath previous arm label (supports 3-8+ wrapped lines!)
                     if row_labels[-1].startswith("Arm "):
                         row_labels[-1] = frag
                     else:
                         row_labels[-1] = f"{row_labels[-1]} {frag}".strip()
+                    last_label_y = row_cy
                 else:
                     pending_label_parts.append((row_cy, frag))
             continue
@@ -230,6 +245,7 @@ def parse_risk_table_tokens(
 
         row_labels.append(lbl)
         row_ys.append(row_cy)
+        last_label_y = row_cy
         n_risk_matrix.append(row_nr)
         aux_matrix.append(row_aux)
         iv_matrix.append(row_iv)
@@ -252,11 +268,27 @@ def parse_risk_table_tokens(
     if not n_risk_matrix and not warnings:
         warnings.append("No numeric risk-table rows detected")
 
+    detected_aux_kind: Optional[Literal["cumevents", "cumcensor"]] = None
+    if any_aux:
+        header_blob = " ".join(header_texts)
+        has_cens_hdr = bool(aux_censor_re.search(header_blob))
+        has_ev_hdr = bool(aux_event_re.search(header_blob))
+        if has_cens_hdr and not has_ev_hdr:
+            detected_aux_kind = "cumcensor"
+        elif has_ev_hdr and not has_cens_hdr:
+            detected_aux_kind = "cumevents"
+        else:
+            warnings.append(
+                "Detected parenthetical numbers in risk table with unspecified header (events vs censored) — "
+                "ignored in IPD reconstruction until clarified in Risk Table & Mode."
+            )
+
     return ParsedRiskTable(
         timepoints=tick_vals_sorted,
         row_labels=row_labels,
         n_risk_matrix=n_risk_matrix,
         aux_matrix=aux_matrix if any_aux else None,
+        aux_kind=detected_aux_kind,
         interval_events_matrix=iv_matrix if any_iv else None,
         warnings=warnings,
     )
