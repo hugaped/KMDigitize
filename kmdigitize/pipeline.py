@@ -2775,6 +2775,20 @@ def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, P
             if state.calibration is not None
             else None
         ),
+        "risk_table": (
+            {
+                "timepoints": [float(t) for t in state.risk_table.timepoints],
+                "rows": [
+                    {
+                        "label": str(lbl),
+                        "counts": [int(c) if c is not None else None for c in row],
+                    }
+                    for lbl, row in zip(state.risk_table.row_labels, state.risk_table.n_risk_matrix)
+                ],
+            }
+            if state.risk_table is not None and state.risk_table.n_risk_matrix
+            else None
+        ),
         "arm_matches": [
             {
                 "arm_id": m.arm_id,

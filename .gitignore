@@ -35,4 +35,5 @@ benchmarks/nice_ta/
 benchmarks/pmc_audit/
 benchmarks/pmc_domains/
 benchmarks/pmc_expansion/
+benchmarks/external_blind/
 !benchmarks/audit_taxonomy.csv
