@@ -145,13 +145,15 @@ def apply_realistic_degradations(
     meta: SampleMetadata,
     rng: np.random.Generator,
     hard_case: bool = False,
+    vintage_scan: bool = False,
 ) -> tuple[Image.Image, np.ndarray, Optional[np.ndarray], SampleMetadata]:
     """Apply realistic publication/scan/PDF-screenshot degradations synchronously."""
     deg = DegradationParams(dpi=meta.degradation.dpi, pdf_roundtrip=meta.degradation.pdf_roundtrip)
 
-    # 1. Mild scan rotation (35% overall, 50% in hard cases)
-    if rng.random() < (0.50 if hard_case else 0.30):
-        angle = float(np.clip(rng.normal(0.0, 1.4), -4.5, 4.5))
+    # 1. Mild scan rotation (35% overall, 50% in hard cases, 70% in vintage scans)
+    rot_prob = 0.70 if vintage_scan else (0.50 if hard_case else 0.30)
+    if rng.random() < rot_prob:
+        angle = float(np.clip(rng.normal(0.0, 1.6 if vintage_scan else 1.4), -4.5, 4.5))
         if abs(angle) > 0.15:
             img, arm_masks, nuisance_mask, meta = _apply_rotation_sync(
                 img, arm_masks, nuisance_mask, meta, angle
@@ -159,8 +161,9 @@ def apply_realistic_degradations(
             deg.rotation_deg = round(angle, 3)
 
     # 2. Optional downscale-upscale pixelation (preserves exact canvas size -> masks remain aligned!)
-    if rng.random() < (0.35 if hard_case else 0.20):
-        factor = float(rng.uniform(0.55, 0.85))
+    down_prob = 0.75 if vintage_scan else (0.35 if hard_case else 0.20)
+    if rng.random() < down_prob:
+        factor = float(rng.uniform(0.46, 0.72)) if vintage_scan else float(rng.uniform(0.55, 0.85))
         w, h = img.size
         sw, sh = max(200, int(round(w * factor))), max(150, int(round(h * factor)))
         img = img.resize((sw, sh), resample=Image.Resampling.BILINEAR).resize(
@@ -168,28 +171,67 @@ def apply_realistic_degradations(
         )
         deg.downscale_factor = round(factor, 3)
 
+    # 2b. Vintage photocopy ink-bleed / thinning (blended 3x3 morphological filter, zero spatial shift!)
+    if vintage_scan and rng.random() < 0.65:
+        morph_img = img.filter(ImageFilter.MinFilter(3) if rng.random() < 0.55 else ImageFilter.MaxFilter(3))
+        blend_a = float(rng.uniform(0.22, 0.45))
+        img = Image.blend(img, morph_img, blend_a)
+
     # 3. Mild optical/scan blur
-    if rng.random() < (0.30 if hard_case else 0.15):
-        sigma = float(rng.uniform(0.3, 1.0))
+    blur_prob = 0.65 if vintage_scan else (0.30 if hard_case else 0.15)
+    if rng.random() < blur_prob:
+        sigma = float(rng.uniform(0.45, 1.25)) if vintage_scan else float(rng.uniform(0.3, 1.0))
         img = img.filter(ImageFilter.GaussianBlur(radius=sigma))
         deg.blur_sigma = round(sigma, 3)
 
-    # 4. Photometric scan artifacts (paper tint / vignetting / Gaussian noise)
+    # 4. Photometric scan artifacts (paper tint / page-gutter vignetting / Gaussian noise / halftone & dust speckles)
     arr = np.asarray(img, dtype=np.float32)
 
-    if rng.random() < (0.25 if hard_case else 0.10):
-        # Warm yellowed scan tint + subtle uneven illumination
+    tint_prob = 0.75 if vintage_scan else (0.25 if hard_case else 0.10)
+    if rng.random() < tint_prob:
+        # Warm yellowed scan tint + subtle uneven illumination / page-gutter shadow
         h, w, _ = arr.shape
         yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-        grad = 1.0 - float(rng.uniform(0.02, 0.07)) * ((xx / max(w, 1) - 0.5) ** 2 + (yy / max(h, 1) - 0.5) ** 2)
+        grad = 1.0 - float(rng.uniform(0.04, 0.12) if vintage_scan else rng.uniform(0.02, 0.07)) * (
+            (xx / max(w, 1) - 0.5) ** 2 + (yy / max(h, 1) - 0.5) ** 2
+        )
+        if vintage_scan and rng.random() < 0.55:
+            # Asymmetric left or right book-binding gutter shadow
+            side_x = (xx / max(w, 1)) if rng.random() < 0.5 else (1.0 - xx / max(w, 1))
+            gutter = 1.0 - float(rng.uniform(0.05, 0.16)) * np.exp(-side_x * 6.5)
+            grad = grad * gutter
         tint = np.array([1.0, float(rng.uniform(0.96, 0.99)), float(rng.uniform(0.90, 0.96))], dtype=np.float32)
         arr = np.clip(arr * grad[:, :, None] * tint[None, None, :], 0, 255)
         deg.paper_tint = True
 
-    if rng.random() < (0.30 if hard_case else 0.12):
-        noise_sigma = float(rng.uniform(2.0, 9.0))
+    if vintage_scan and rng.random() < 0.65:
+        # Contrast washout / photocopy tone curve (lifted blacks, slightly compressed whites)
+        black_lift = float(rng.uniform(8.0, 28.0))
+        white_drop = float(rng.uniform(232.0, 250.0))
+        arr = np.clip(black_lift + (arr / 255.0) * (white_drop - black_lift), 0.0, 255.0)
+
+    noise_prob = 0.80 if vintage_scan else (0.30 if hard_case else 0.12)
+    if rng.random() < noise_prob:
+        noise_sigma = float(rng.uniform(4.0, 14.0)) if vintage_scan else float(rng.uniform(2.0, 9.0))
         arr = np.clip(arr + rng.normal(0.0, noise_sigma, size=arr.shape), 0, 255)
         deg.noise_sigma = round(noise_sigma, 3)
+
+    if vintage_scan and rng.random() < 0.70:
+        # Sparse scanner dust speckles & subtle ordered halftone grain
+        h, w, _ = arr.shape
+        speckle_rate = float(rng.uniform(0.0005, 0.0022))
+        u_sp = rng.random((h, w))
+        dark_sp = u_sp < (speckle_rate * 0.7)
+        light_sp = (u_sp >= (speckle_rate * 0.7)) & (u_sp < speckle_rate)
+        arr[dark_sp] = float(rng.uniform(15.0, 75.0))
+        arr[light_sp] = float(rng.uniform(225.0, 255.0))
+        if rng.random() < 0.45:
+            # Subtle 2x2 periodic halftone texture on non-white ink regions
+            yy2 = (np.arange(h) % 2)[:, None]
+            xx2 = (np.arange(w) % 2)[None, :]
+            ht = ((yy2 ^ xx2).astype(np.float32) - 0.5) * float(rng.uniform(10.0, 24.0))
+            mid_ink = np.mean(arr, axis=2) < 225.0
+            arr[mid_ink] = np.clip(arr[mid_ink] + ht[mid_ink, None], 0.0, 255.0)
 
     img = Image.fromarray(arr.astype(np.uint8), mode="RGB")
 
@@ -203,21 +245,24 @@ def apply_realistic_degradations(
         img = Image.alpha_composite(img.convert("RGBA"), overlay).convert("RGB")
 
     # 6. Occasional grayscale conversion (photocopied / B&W journal print)
-    if rng.random() < (0.20 if hard_case else 0.08):
+    gray_prob = 0.92 if vintage_scan else (0.20 if hard_case else 0.08)
+    if rng.random() < gray_prob:
         img = img.convert("L").convert("RGB")
         deg.grayscale = True
         if "grayscale_scan" not in meta.difficulty_tags:
             meta.difficulty_tags.append("grayscale_scan")
 
     # 7. JPEG compression ringing (applied in-memory so downstream image matches saved file)
-    if rng.random() < 0.85:
-        q = int(rng.integers(52 if hard_case else 68, 98))
+    if vintage_scan or rng.random() < 0.85:
+        q = int(rng.integers(36, 64)) if vintage_scan else int(rng.integers(52 if hard_case else 68, 98))
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=q)
         buf.seek(0)
         img = Image.open(buf).convert("RGB")
         deg.jpeg_quality = q
 
+    if vintage_scan and "vintage_1990s_scan" not in meta.difficulty_tags:
+        meta.difficulty_tags.append("vintage_1990s_scan")
     if deg.blur_sigma > 0 or deg.noise_sigma > 0 or deg.paper_tint or abs(deg.rotation_deg) > 0.5:
         if "degraded_scan" not in meta.difficulty_tags:
             meta.difficulty_tags.append("degraded_scan")

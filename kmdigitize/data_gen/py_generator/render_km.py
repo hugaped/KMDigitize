@@ -96,7 +96,9 @@ def _canvas_pdf_roundtrip(fig: plt.Figure, dpi: int) -> Optional[np.ndarray]:
     return arr
 
 
-def _fmt_int(val: int, use_commas: bool) -> str:
+def _fmt_int(val: int, use_commas: bool, use_spaces: bool = False) -> str:
+    if use_spaces:
+        return f"{val:,}".replace(",", " ")
     return f"{val:,}" if use_commas else f"{val}"
 
 
@@ -151,6 +153,9 @@ def _draw_censor_marks(
 
 
 def _transform_y(surv: np.ndarray, style: PlotStyleConfig) -> np.ndarray:
+    if style.is_cumhaz:
+        # Exact Nelson-Aalen cumulative hazard H(t) = -ln(S(t)), rising above 1.0 up to y_max
+        return np.clip(-np.log(np.clip(surv, 1e-4, 1.0)), 0.0, float(style.y_max))
     y_mult = 100.0 if style.y_scale == "percent" else 1.0
     if style.curve_type == "cuminc":
         return (1.0 - surv) * y_mult
@@ -196,9 +201,16 @@ def generate_python_sample(
     try_pdf_roundtrip: bool = True,
     exclude_engines: Optional[set[str]] = None,
     continuous_prob: float = 0.35,
+    profile: str = "default",
+    force_archetype: Optional[str] = None,
 ) -> tuple[Image.Image, SampleMetadata, np.ndarray, np.ndarray, np.ndarray]:
-    """Generate one complete v1.5 pixel-exact synthetic KM sample bundle."""
-    study: SimulatedStudy = simulate_study(rng, hard_case=hard_case)
+    """Generate one complete v1.5 / Sprint C pixel-exact synthetic KM sample bundle."""
+    study: SimulatedStudy = simulate_study(
+        rng,
+        hard_case=hard_case,
+        profile=profile,
+        force_archetype=force_archetype,
+    )
     min_surv = min(float(np.min(a.survival)) for a in study.arms)
     max_cuminc = max(float(np.max(1.0 - a.survival)) for a in study.arms)
     max_n_init = max(a.n_init for a in study.arms)
@@ -212,10 +224,16 @@ def generate_python_sample(
         hard_case=hard_case,
         exclude_engines=exclude_engines,
         continuous_prob=continuous_prob,
+        profile=profile,
+        force_archetype=force_archetype,
     )
 
-    plt.rcParams["font.family"] = "sans-serif"
-    plt.rcParams["font.sans-serif"] = [style.font_family, "DejaVu Sans"]
+    if style.font_family in ("Times New Roman", "DejaVu Serif", "Georgia"):
+        plt.rcParams["font.family"] = "serif"
+        plt.rcParams["font.serif"] = [style.font_family, "DejaVu Serif"]
+    else:
+        plt.rcParams["font.family"] = "sans-serif"
+        plt.rcParams["font.sans-serif"] = [style.font_family, "DejaVu Sans"]
     plt.rcParams["font.size"] = style.font_size
 
     fig = plt.figure(
@@ -230,25 +248,25 @@ def generate_python_sample(
     has_inside_sas_tbl = style.has_risk_table and style.risk_table_placement == "inside_sas"
 
     if has_below_tbl:
-        left_m = 0.22 if max_lbl_len > 22 else 0.17
+        left_m = 0.27 if (max_lbl_len > 25 or style.risk_table_space_thousands) else (0.22 if max_lbl_len > 18 else 0.17)
     elif has_inside_sas_tbl:
         left_m = 0.16
     else:
         left_m = 0.13
 
     if style.legend_mode == "right":
-        right_m = 0.72 if max_lbl_len > 18 else 0.76
+        right_m = 0.70 if max_lbl_len > 18 else 0.76
     elif style.legend_mode == "direct_floating":
-        right_m = 0.88
+        right_m = 0.86
     else:
         right_m = 0.96
 
     if style.inset_style == "booktabs_table":
         top_m = 0.79
-    elif style.title and style.legend_mode == "top":
+    elif (style.title or style.has_colored_top_banner) and style.legend_mode == "top":
         top_m = 0.81
-    elif style.title or style.legend_mode == "top" or style.horizontal_y_title:
-        top_m = 0.88
+    elif style.title or style.has_colored_top_banner or style.legend_mode == "top" or style.horizontal_y_title:
+        top_m = 0.87
     else:
         top_m = 0.94
 
@@ -280,7 +298,9 @@ def generate_python_sample(
 
     ax.set_facecolor(style.panel_bg_color)
     span_x = study.max_time - study.start_time
-    x_pad_left = study.start_time - span_x * float(rng.uniform(0.012, 0.032))
+    x_pad_left = study.start_time - span_x * (
+        float(rng.uniform(0.045, 0.065)) if style.risk_table_space_thousands else float(rng.uniform(0.015, 0.035))
+    )
     x_pad_right = study.max_time + span_x * float(rng.uniform(0.025, 0.065))
     y_span = style.y_max - style.y_min
 
@@ -293,27 +313,51 @@ def generate_python_sample(
     ax.set_xlim(x_pad_left, x_pad_right)
     ax.set_ylim(style.y_min - extra_y_bot, style.y_max + 0.04 * y_span)
 
-    # Spines & detached-axes option (Acta Orthopaedica!)
-    if not style.spine_box:
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-    for sp in ax.spines.values():
-        sp.set_linewidth(1.4 if style.engine == "py_prism" else 0.9)
-        sp.set_color("#111111")
-    if style.detached_axes:
-        ax.spines["left"].set_bounds(style.y_min, style.y_max)
-        ax.spines["bottom"].set_bounds(study.start_time, study.max_time)
+    # Spines: spineless ggplot2/theme_minimal/BMJ modes OR traditional spines/detached axes!
+    if style.spineless_mode in ("minimal_grid", "ggplot_grey_spineless"):
+        for sp in ax.spines.values():
+            sp.set_visible(False)
+    elif style.spineless_mode == "bmj_horizontal_grid":
+        for sp_name in ("top", "right", "left"):
+            ax.spines[sp_name].set_visible(False)
+        if rng.random() < 0.50:
+            ax.spines["bottom"].set_visible(False)
+        else:
+            ax.spines["bottom"].set_linewidth(0.75)
+            ax.spines["bottom"].set_color("#666666")
+    else:
+        if not style.spine_box:
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+        for sp in ax.spines.values():
+            sp.set_linewidth(1.4 if style.engine == "py_prism" else 0.9)
+            sp.set_color("#111111")
+        if style.detached_axes:
+            ax.spines["left"].set_bounds(style.y_min, style.y_max)
+            ax.spines["bottom"].set_bounds(study.start_time, study.max_time)
 
-    ax.tick_params(
-        which="major",
-        direction=style.tick_direction,
-        length=5.0 if style.engine == "py_prism" else 3.8,
-        width=1.2 if style.engine == "py_prism" else 0.85,
-        labelsize=style.font_size * 0.88,
-    )
+    if style.spineless_mode == "minimal_grid":
+        ax.tick_params(which="major", length=0.0, width=0.0, labelsize=style.font_size * 0.88, pad=4.0)
+    elif style.spineless_mode == "ggplot_grey_spineless":
+        stub_len = 0.0 if rng.random() < 0.45 else 2.8
+        ax.tick_params(
+            which="major", direction="out", length=stub_len, width=0.65,
+            color="#555555", labelsize=style.font_size * 0.88,
+        )
+    elif style.spineless_mode == "bmj_horizontal_grid":
+        ax.tick_params(axis="y", which="major", length=0.0, width=0.0, labelsize=style.font_size * 0.88, pad=4.0)
+        ax.tick_params(axis="x", which="major", length=2.5 if ax.spines["bottom"].get_visible() else 0.0, width=0.7, color="#666666", labelsize=style.font_size * 0.88)
+    else:
+        ax.tick_params(
+            which="major",
+            direction=style.tick_direction,
+            length=5.0 if style.engine == "py_prism" else 3.8,
+            width=1.2 if style.engine == "py_prism" else 0.85,
+            labelsize=style.font_size * 0.88,
+        )
 
-    # Major X ticks
-    x_tick_vals = [float(t) for t in study.risk_times]
+    # Major X ticks (may be coarser than study.risk_times when dense_subtick_rt is active!)
+    x_tick_vals = [float(t) for t in (study.x_axis_ticks if study.x_axis_ticks else study.risk_times)]
     ax.set_xticks(x_tick_vals)
     x_tick_labels: list[str] = []
     for t in x_tick_vals:
@@ -332,8 +376,12 @@ def generate_python_sample(
         ha="right" if style.rotate_x_ticks == 45 else "center",
     )
 
-    # Major Y ticks (including sparse 3-tick Prism & tight cuminc ranges & European decimal commas!)
-    if style.sparse_3_yticks and style.y_min == 0.0 and style.y_max in (1.0, 100.0):
+    # Major Y ticks (including Nelson-Aalen cumhaz > 1.0, Stata leading dot, sparse Prism & tight cuminc!)
+    if style.is_cumhaz:
+        y_step = 0.25 if y_span <= 1.55 else 0.50
+        y_ticks_raw = np.arange(style.y_min, style.y_max + y_step * 0.01, y_step)
+        y_tick_vals = [float(round(v, 4)) for v in y_ticks_raw if v <= style.y_max + 1e-6]
+    elif style.sparse_3_yticks and style.y_min == 0.0 and style.y_max in (1.0, 100.0):
         y_tick_vals = [0.0, 0.5 * style.y_max, style.y_max]
     else:
         if y_span <= 0.06:
@@ -359,24 +407,41 @@ def generate_python_sample(
 
     ax.set_yticks(y_tick_vals)
     y_tick_labels = []
+    use_fixed_dec = (y_span < 0.5) or (rng.random() < 0.60)
     for v in y_tick_vals:
         if style.y_scale == "percent":
             txt = f"{int(round(v))}%" if style.percent_symbol else f"{int(round(v))}"
+        elif style.stata_leading_dot_y:
+            if abs(v) < 1e-9:
+                txt = ".00" if (use_fixed_dec and rng.random() < 0.35) else "0"
+            elif abs(v - 1.0) < 1e-6:
+                txt = "1.00" if (use_fixed_dec and rng.random() < 0.35) else "1"
+            elif 0.0 < v < 1.0:
+                raw_s = f"{v:.2f}" if use_fixed_dec else f"{v:g}"
+                txt = raw_s[1:] if raw_s.startswith("0.") else raw_s
+            else:
+                txt = f"{v:g}"
         else:
-            txt = f"{v:.2f}" if (y_span < 0.5 or rng.random() < 0.65) else f"{v:g}"
+            txt = f"{v:.2f}" if (use_fixed_dec and not style.is_cumhaz) else f"{v:g}"
             if style.decimal_comma:
                 txt = txt.replace(".", ",")
         y_tick_labels.append(txt)
     ax.set_yticklabels(y_tick_labels, rotation=style.rotate_y_ticks)
 
-    # Minor unlabelled ticks (Osteoporosis Int / Prism / SAS — ignored by major tick_px calibration!)
-    if style.minor_ticks:
+    # Minor unlabelled ticks (or faint ggplot minor gridlines in spineless mode!)
+    if style.spineless_mode in ("minimal_grid", "ggplot_grey_spineless"):
+        ax.xaxis.set_minor_locator(mticker.AutoMinorLocator(2))
+        ax.yaxis.set_minor_locator(mticker.AutoMinorLocator(2))
+        ax.tick_params(which="minor", length=0.0, width=0.0)
+        minor_gc = "#FFFFFF" if style.spineless_mode == "ggplot_grey_spineless" else "#EEEEEE"
+        ax.grid(which="minor", linestyle="-", color=minor_gc, alpha=0.65, linewidth=0.45, zorder=0)
+    elif style.minor_ticks:
         ax.xaxis.set_minor_locator(mticker.AutoMinorLocator(2))
         ax.yaxis.set_minor_locator(mticker.AutoMinorLocator(2))
         ax.tick_params(which="minor", direction=style.tick_direction, length=2.2, width=0.6)
 
     # Broken y-axis glyph (//)
-    if style.broken_y_axis:
+    if style.broken_y_axis and style.spineless_mode == "none":
         d = 0.014
         kw = dict(transform=ax.transAxes, color="#111111", clip_on=False, linewidth=1.1)
         ax.plot((-d, +d), (0.04 - d, 0.04 + d), **kw)
@@ -384,9 +449,11 @@ def generate_python_sample(
 
     # Gridlines (nuisance)
     if style.grid_mode == "y_only":
-        ax.yaxis.grid(True, linestyle="-", color=style.grid_color, alpha=style.grid_alpha, linewidth=0.65, zorder=0)
+        ax.yaxis.grid(True, linestyle="-", color=style.grid_color, alpha=style.grid_alpha, linewidth=0.80 if style.spineless_mode != "none" else 0.65, zorder=0)
     elif style.grid_mode == "both":
-        ax.grid(True, linestyle="--" if rng.random() < 0.5 else "-", color=style.grid_color, alpha=style.grid_alpha, linewidth=0.6, zorder=0)
+        g_ls = "-" if style.spineless_mode != "none" else ("--" if rng.random() < 0.5 else "-")
+        g_lw = 0.90 if style.spineless_mode == "ggplot_grey_spineless" else 0.65
+        ax.grid(which="major", linestyle=g_ls, color=style.grid_color, alpha=style.grid_alpha, linewidth=g_lw, zorder=0)
 
     # Axis titles & panel letters
     xlab_text = "Age (years)" if study.is_age_axis else f"Time ({study.time_unit})"
@@ -399,7 +466,9 @@ def generate_python_sample(
         loc="right" if style.engine == "py_acta_ortho" else "center",
     )
 
-    if style.curve_type == "survival":
+    if style.is_cumhaz:
+        ylab_text = str(rng.choice(["Cumulative Hazard", "Nelson-Aalen Cumulative Hazard", "Cumulative Event Hazard"]))
+    elif style.curve_type == "survival":
         ylab_text = "Survival (%)" if style.y_scale == "percent" else "Survival Probability"
         if style.engine == "py_acta_ortho":
             ylab_text = "Prosthesis survival (%)" if style.y_scale == "percent" else "Revision-free survival"
@@ -455,26 +524,51 @@ def generate_python_sample(
                     fontsize=style.font_size * 0.70, color="#444444", ha="center", va="top", zorder=1,
                 )
 
-    # 1. Confidence intervals (ribbon, outlined ribbon, or dashed step lines)
+    # 1. Confidence intervals (ribbon, outlined, heavy translucent, hatched, or dashed/tight step lines)
+    hatch_pool = ["///", "\\\\\\", "...", "xxx", "///", "\\\\\\"]
     if style.has_ci:
         for arm in study.arms:
             c = style.colors[arm.arm_id]
             y_lo = _transform_y(arm.ci_lower if style.curve_type == "survival" else arm.ci_upper, style)
             y_hi = _transform_y(arm.ci_upper if style.curve_type == "survival" else arm.ci_lower, style)
-            if style.ci_style in ("ribbon", "ribbon_outlined"):
-                ax.fill_between(arm.times, y_lo, y_hi, step="post", color=c, alpha=style.ci_alpha, edgecolor="none", zorder=1)
+            if style.ci_style in ("ribbon", "ribbon_outlined", "ribbon_heavy"):
+                edge_c = c if style.ci_style == "ribbon_heavy" else "none"
+                edge_lw = 0.85 if style.ci_style == "ribbon_heavy" else 0.0
+                ax.fill_between(arm.times, y_lo, y_hi, step="post", color=c, alpha=style.ci_alpha, edgecolor=edge_c, linewidth=edge_lw, zorder=1)
                 nuisance_draw_fns.append(
                     lambda a_m, t=arm.times, lo=y_lo, hi=y_hi: a_m.fill_between(t, lo, hi, step="post", color="black", alpha=1.0, edgecolor="none")
                 )
-                if style.ci_style == "ribbon_outlined":
-                    ax.step(arm.times, y_lo, where="post", color=c, linewidth=0.55, alpha=0.55, zorder=2)
-                    ax.step(arm.times, y_hi, where="post", color=c, linewidth=0.55, alpha=0.55, zorder=2)
+                if style.ci_style in ("ribbon_outlined", "ribbon_heavy"):
+                    ol_lw = 0.80 if style.ci_style == "ribbon_heavy" else 0.55
+                    ol_al = 0.72 if style.ci_style == "ribbon_heavy" else 0.55
+                    ax.step(arm.times, y_lo, where="post", color=c, linewidth=ol_lw, alpha=ol_al, zorder=2)
+                    ax.step(arm.times, y_hi, where="post", color=c, linewidth=ol_lw, alpha=ol_al, zorder=2)
                     nuisance_draw_fns.append(
-                        lambda a_m, t=arm.times, lo=y_lo, hi=y_hi: (
-                            a_m.step(t, lo, where="post", color="black", linewidth=0.6),
-                            a_m.step(t, hi, where="post", color="black", linewidth=0.6),
+                        lambda a_m, t=arm.times, lo=y_lo, hi=y_hi, lw=ol_lw: (
+                            a_m.step(t, lo, where="post", color="black", linewidth=lw),
+                            a_m.step(t, hi, where="post", color="black", linewidth=lw),
                         )
                     )
+            elif style.ci_style == "ribbon_hatched":
+                hp = hatch_pool[arm.arm_id % len(hatch_pool)]
+                ax.fill_between(
+                    arm.times, y_lo, y_hi, step="post",
+                    facecolor=c, alpha=style.ci_alpha, edgecolor=c, hatch=hp, linewidth=0.55, zorder=1,
+                )
+                nuisance_draw_fns.append(
+                    lambda a_m, t=arm.times, lo=y_lo, hi=y_hi: a_m.fill_between(t, lo, hi, step="post", color="black", alpha=1.0, edgecolor="none")
+                )
+            elif style.ci_style == "step_tight":
+                lw_ci = max(0.75, style.linewidths[arm.arm_id] * 0.78)
+                ls_ci = (0, (2.2, 1.8)) if arm.arm_id % 2 == 0 else (0, (1.2, 1.4))
+                ax.step(arm.times, y_lo, where="post", color=c, linestyle=ls_ci, linewidth=lw_ci, alpha=0.88, zorder=2)
+                ax.step(arm.times, y_hi, where="post", color=c, linestyle=ls_ci, linewidth=lw_ci, alpha=0.88, zorder=2)
+                nuisance_draw_fns.append(
+                    lambda a_m, t=arm.times, lo=y_lo, hi=y_hi, lw=lw_ci, ls=ls_ci: (
+                        a_m.step(t, lo, where="post", color="black", linestyle=ls, linewidth=lw),
+                        a_m.step(t, hi, where="post", color="black", linestyle=ls, linewidth=lw),
+                    )
+                )
             else:
                 lw_ci = max(0.65, style.linewidths[arm.arm_id] * 0.62)
                 ax.step(arm.times, y_lo, where="post", color=c, linestyle=(0, (4, 3)), linewidth=lw_ci, alpha=0.75, zorder=2)
@@ -486,22 +580,31 @@ def generate_python_sample(
                     )
                 )
 
-    # 2. Vertical landmark drop lines + touching percentage callouts (CheckMate 816 / NICE TA style!)
+    # 2. Vertical landmark drop lines + optional horizontal Y-axis guides + touching percentage callouts
     if style.has_landmark_drops and style.curve_type == "survival":
-        lm_fracs = [0.30, 0.60] if rng.random() < 0.65 else [0.50]
+        lm_fracs = [0.25, 0.50, 0.75] if (style.arm_colored_ref_lines and rng.random() < 0.45) else ([0.30, 0.60] if rng.random() < 0.65 else [0.50])
         for lf in lm_fracs:
             t_lm = study.start_time + span_x * lf
-            # Snap to nearest x_tick if close
             nearest_t = min(x_tick_vals, key=lambda xt: abs(xt - t_lm))
             if study.start_time < nearest_t < study.max_time:
                 t_lm = nearest_t
             arm_ys_at_lm = [_eval_step_at(a.times, _transform_y(a.survival, style), t_lm) for a in study.arms]
             top_y = max(arm_ys_at_lm)
-            ax.plot([t_lm, t_lm], [style.y_min, top_y], color="#333333", linestyle="--", linewidth=0.9, zorder=2)
+            lm_col = style.colors[0] if (style.arm_colored_ref_lines and rng.random() < 0.45) else "#333333"
+            lm_ls = str(rng.choice(["--", ":", "-."])) if style.arm_colored_ref_lines else "--"
+            lm_lw = float(rng.uniform(0.85, 1.30)) if style.arm_colored_ref_lines else 0.9
+            ax.plot([t_lm, t_lm], [style.y_min, top_y], color=lm_col, linestyle=lm_ls, linewidth=lm_lw, zorder=2)
             nuisance_draw_fns.append(
-                lambda a_m, tl=t_lm, ym=style.y_min, ty=top_y: a_m.plot([tl, tl], [ym, ty], color="black", linestyle="--", linewidth=0.9)
+                lambda a_m, tl=t_lm, ym=style.y_min, ty=top_y, lw=lm_lw: a_m.plot([tl, tl], [ym, ty], color="black", linestyle="-", linewidth=max(1.2, lw))
             )
-            # Touching percentage/survival callouts for top 2 arms
+            if style.arm_colored_ref_lines and rng.random() < 0.50:
+                for a_idx in range(min(2, study.n_arms)):
+                    val_y = arm_ys_at_lm[a_idx]
+                    hcol = style.colors[a_idx]
+                    ax.plot([study.start_time, t_lm], [val_y, val_y], color=hcol, linestyle=lm_ls, linewidth=lm_lw * 0.9, alpha=0.85, zorder=2)
+                    nuisance_draw_fns.append(
+                        lambda a_m, st=study.start_time, tl=t_lm, vy=val_y, lw=lm_lw: a_m.plot([st, tl], [vy, vy], color="black", linestyle="-", linewidth=max(1.2, lw))
+                    )
             for a_idx in range(min(2, study.n_arms)):
                 val_y = arm_ys_at_lm[a_idx]
                 lbl_s = f"{val_y:.1f}" if style.y_scale == "percent" else f"{val_y:.2f}"
@@ -517,18 +620,25 @@ def generate_python_sample(
                     zorder=6,
                 )
 
-    # 3. Median survival lines & optional full-width 50% horizontal reference line
+    # 3. Median survival lines (dark or arm-colored dashed/dotted/solid axis-touching guides!) & 50% ref line
     if style.has_median_lines and style.curve_type == "survival":
         y_half = 50.0 if style.y_scale == "percent" else 0.5
         if style.y_min < y_half < style.y_max:
+            med_ls = str(rng.choice(["--", ":", "-"])) if style.arm_colored_ref_lines else "--"
+            med_lw = float(rng.uniform(0.85, 1.35)) if style.arm_colored_ref_lines else 0.8
             for arm in study.arms:
                 if arm.median_true is not None and study.start_time < arm.median_true <= study.max_time:
+                    m_col = style.colors[arm.arm_id] if style.arm_colored_ref_lines else "#555555"
                     if "h" in style.median_mode:
-                        ax.plot([study.start_time, arm.median_true], [y_half, y_half], color="#555555", linestyle="--", linewidth=0.8, zorder=2)
-                        nuisance_draw_fns.append(lambda a_m, st=study.start_time, mt=arm.median_true, yh=y_half: a_m.plot([st, mt], [yh, yh], color="black", linestyle="--", linewidth=0.8))
+                        ax.plot([study.start_time, arm.median_true], [y_half, y_half], color=m_col, linestyle=med_ls, linewidth=med_lw, zorder=2)
+                        nuisance_draw_fns.append(
+                            lambda a_m, st=study.start_time, mt=arm.median_true, yh=y_half, lw=med_lw: a_m.plot([st, mt], [yh, yh], color="black", linestyle="-", linewidth=max(1.2, lw))
+                        )
                     if "v" in style.median_mode:
-                        ax.plot([arm.median_true, arm.median_true], [style.y_min, y_half], color="#555555", linestyle="--", linewidth=0.8, zorder=2)
-                        nuisance_draw_fns.append(lambda a_m, mt=arm.median_true, ym=style.y_min, yh=y_half: a_m.plot([mt, mt], [ym, yh], color="black", linestyle="--", linewidth=0.8))
+                        ax.plot([arm.median_true, arm.median_true], [style.y_min, y_half], color=m_col, linestyle=med_ls, linewidth=med_lw, zorder=2)
+                        nuisance_draw_fns.append(
+                            lambda a_m, mt=arm.median_true, ym=style.y_min, yh=y_half, lw=med_lw: a_m.plot([mt, mt], [ym, yh], color="black", linestyle="-", linewidth=max(1.2, lw))
+                        )
     elif style.has_full_h50_ref and style.curve_type == "survival":
         y_half = 50.0 if style.y_scale == "percent" else 0.5
         if style.y_min < y_half < style.y_max:
@@ -536,7 +646,7 @@ def generate_python_sample(
             ref_ls = ":" if rng.random() < 0.65 else "--"
             ax.axhline(y_half, color=ref_col, linestyle=ref_ls, linewidth=1.0, alpha=0.85, zorder=2)
             nuisance_draw_fns.append(
-                lambda a_m, yh=y_half, ls=ref_ls: a_m.axhline(yh, color="black", linestyle=ls, linewidth=1.0)
+                lambda a_m, yh=y_half: a_m.axhline(yh, color="black", linestyle="-", linewidth=1.4)
             )
 
     # 4. Smooth parametric extrapolation overlay (NICE HTA nuisance!)
@@ -552,6 +662,7 @@ def generate_python_sample(
 
     # 5. MAIN KM STEP CURVES & PER-ARM CENSORING MARKS
     legend_handles = []
+    vintage_markers = ["o", "^", "s", "D", "v", "P"]
     for arm in study.arms:
         y_vals = _transform_y(arm.survival, style)
         c = style.colors[arm.arm_id]
@@ -561,15 +672,36 @@ def generate_python_sample(
             arm.times, y_vals, where="post",
             color=c, linestyle=ls, linewidth=lw, zorder=4,
         )
+        # Vintage 1990s monochrome geometric data markers placed at evenly spaced intervals along curve
+        arm_data_marker = None
+        if style.curve_data_markers:
+            arm_data_marker = vintage_markers[arm.arm_id % len(vintage_markers)]
+            m_fill = "white" if (arm.arm_id % 2 == 1) else c
+            n_pts_m = int(rng.integers(5, 9))
+            t_max_a = float(arm.times[-1])
+            t_grid_m = np.linspace(study.start_time + 0.08 * (t_max_a - study.start_time), t_max_a, n_pts_m)
+            y_grid_m = np.array([_eval_step_at(arm.times, y_vals, float(tm)) for tm in t_grid_m], dtype=np.float64)
+            ax.plot(
+                t_grid_m, y_grid_m, linestyle="None", marker=arm_data_marker,
+                markersize=float(rng.uniform(4.2, 5.8)),
+                markerfacecolor=m_fill, markeredgecolor=c, markeredgewidth=0.9, zorder=5,
+            )
+
         c_style = style.censor_styles[arm.arm_id]
-        # Build legend handle (with optional marker inside swatch like ggsurvplot/Prism!)
-        marker_in_leg = None
-        if style.legend_swatch_with_marker:
+        # Build legend handle (with optional marker inside swatch like ggsurvplot/Prism/vintage!)
+        marker_in_leg = arm_data_marker
+        if marker_in_leg is None and style.legend_swatch_with_marker:
             marker_in_leg = "+" if c_style in ("+", "|", "up", "down") else ("o" if c_style == "o" else None)
+        leg_lbl = (
+            textwrap.fill(arm.label, width=18, max_lines=2, placeholder="...")
+            if style.legend_mode == "right"
+            else arm.label
+        )
         handle = mlines.Line2D(
             [], [], color=c, linestyle=ls, linewidth=lw,
-            marker=marker_in_leg, markersize=5.0, markerfacecolor="none",
-            label=arm.label,
+            marker=marker_in_leg, markersize=5.0,
+            markerfacecolor=("white" if (arm_data_marker and arm.arm_id % 2 == 1) else ("none" if not arm_data_marker else c)),
+            label=leg_lbl,
         )
         legend_handles.append(handle)
 
@@ -759,6 +891,141 @@ def generate_python_sample(
             )
             inset_artists.append(t_art)
 
+    # 8b. Sprint C Bold In-Panel Negative Distractors (explicitly supervised in nuisance_mask + inset_boxes!)
+    # (a) Embedded clinical HR / median / landmark summary table WITH horizontal rules INSIDE the plot panel!
+    if style.has_in_panel_summary_table and study.n_arms >= 2:
+        hr_t = float(np.exp(rng.normal(-0.22, 0.30)))
+        hr_lo_t = hr_t * float(rng.uniform(0.74, 0.88))
+        hr_hi_t = hr_t * float(rng.uniform(1.12, 1.36))
+        # Place in upper-right for survival (away from legend if needed) or upper-left for cuminc/cumhaz
+        if style.curve_type == "survival":
+            tx0 = 0.44 if style.legend_mode != "inside" else 0.04
+            ty0 = 0.66 if style.legend_mode != "inside" else 0.16
+            if has_inside_sas_tbl and ty0 < 0.28:
+                ty0 = 0.64
+        else:
+            tx0 = 0.04 if style.legend_mode != "inside" else 0.46
+            ty0 = 0.66 if style.legend_mode != "inside" else 0.08
+        tw = 0.56
+        tx0 = float(np.clip(tx0, 0.02, 0.98 - tw))
+        n_rows_t = min(3, study.n_arms)
+        th = 0.078 * (n_rows_t + 2)
+        ty1 = min(0.96, ty0 + th)
+        ty0 = max(0.05, ty1 - th)
+        # Outer white panel + shaded header + dark/colored horizontal booktabs divider rules!
+        bg_rect = plt.Rectangle(
+            (tx0, ty0), tw, ty1 - ty0, transform=ax.transAxes,
+            facecolor="white", edgecolor="#333333", linewidth=0.8, alpha=0.95, zorder=7,
+        )
+        ax.add_patch(bg_rect)
+        inset_artists.append(bg_rect)
+        hdr_h = (ty1 - ty0) / float(n_rows_t + 2)
+        hdr_col = str(rng.choice(["#E8EEF5", "#EFEFEF", "#DCE6F2"]))
+        ax.add_patch(
+            plt.Rectangle(
+                (tx0, ty1 - hdr_h), tw, hdr_h, transform=ax.transAxes,
+                facecolor=hdr_col, edgecolor="none", zorder=7.1,
+            )
+        )
+        rule_col = style.colors[0] if rng.random() < 0.35 else "#222222"
+        # Top, under-header, and bottom horizontal rules (classic source of false flat arms!)
+        for ry_rule in (ty1, ty1 - hdr_h, ty0 + hdr_h, ty0):
+            ax.plot(
+                [tx0, tx0 + tw], [ry_rule, ry_rule], transform=ax.transAxes,
+                color=rule_col, linewidth=1.1, zorder=7.3,
+            )
+        tbl_in_fs = style.font_size * 0.54
+        ax.text(
+            tx0 + 0.02, ty1 - 0.5 * hdr_h, "Arm            Med   12m",
+            transform=ax.transAxes, family="monospace", fontsize=tbl_in_fs,
+            fontweight="bold", color="#111111", va="center", ha="left", clip_on=True, zorder=7.4,
+        )
+        for ri_t in range(n_rows_t):
+            arm_t = study.arms[ri_t]
+            ry_c = ty1 - (ri_t + 1.5) * hdr_h
+            # Small colored swatch rule inside the embedded table
+            ax.plot(
+                [tx0 + 0.015, tx0 + 0.052], [ry_c, ry_c], transform=ax.transAxes,
+                color=style.colors[arm_t.arm_id], linestyle=style.linestyles[arm_t.arm_id],
+                linewidth=1.5, zorder=7.4,
+            )
+            med_s = f"{arm_t.median_true:.1f}" if arm_t.median_true is not None else "NR"
+            lm_v = _eval_step_at(arm_t.times, arm_t.survival, study.start_time + 0.5 * span_x) * 100.0
+            ax.text(
+                tx0 + 0.064, ry_c, f"{arm_t.label[:11]:<11s} {med_s:>4s} {lm_v:4.0f}%",
+                transform=ax.transAxes, family="monospace", fontsize=tbl_in_fs,
+                color="#111111", va="center", ha="left", clip_on=True, zorder=7.4,
+            )
+        ax.text(
+            tx0 + 0.02, ty0 + 0.5 * hdr_h,
+            f"HR {hr_t:.2f} (95% CI {hr_lo_t:.2f}–{hr_hi_t:.2f})",
+            transform=ax.transAxes, fontsize=tbl_in_fs * 1.04, fontweight="bold",
+            color="#111111", va="center", ha="left", clip_on=True, zorder=7.4,
+        )
+        # Mask the entire embedded table & rules strictly into nuisance_mask!
+        nuisance_draw_fns.append(
+            lambda a_m, x0=tx0, y0=ty0, w0=tw, h0=(ty1 - ty0): a_m.add_patch(
+                plt.Rectangle((x0, y0), w0, h0, transform=a_m.transAxes, facecolor="black", edgecolor="black", linewidth=1.5)
+            )
+        )
+
+    # (b) Bold colored top banner / subgroup header hugging the top of the panel (impower150 / rungji!)
+    if style.has_colored_top_banner:
+        banner_txt = str(
+            rng.choice([
+                "Overall Survival — PD-L1 TC3 or IC3 Population",
+                "Progression-Free Survival (Intention-to-Treat)",
+                "Subgroup Analysis: Non-Squamous Histology",
+                "Primary Endpoint: Event-Free Survival",
+                "Kaplan-Meier Analysis — High-Risk Cohort",
+            ])
+        )
+        b_col = style.colors[int(rng.integers(0, len(style.colors)))] if rng.random() < 0.70 else "#1B365D"
+        inside_top = bool(rng.random() < 0.55)
+        b_y = float(rng.uniform(0.90, 0.97)) if inside_top else float(rng.uniform(0.97, 1.01))
+        bar_y = (b_y - 0.065) if inside_top else (b_y - 0.012)
+        ax.plot(
+            [0.02, 0.98], [bar_y, bar_y], transform=ax.transAxes,
+            color=b_col, linewidth=float(rng.uniform(1.5, 2.8)), alpha=0.90, zorder=7.2,
+            clip_on=False,
+        )
+        b_art = ax.text(
+            0.03, b_y, banner_txt, transform=ax.transAxes,
+            fontsize=style.font_size * 0.90, fontweight="bold", color=b_col,
+            va=("top" if inside_top else "bottom"), ha="left", zorder=7.3,
+            bbox=dict(facecolor="white", edgecolor="none", pad=1.0, alpha=0.82),
+        )
+        inset_artists.append(b_art)
+        nuis_y0 = max(0.0, bar_y - 0.015)
+        nuis_h = min(1.0 - nuis_y0, 0.11 if inside_top else 0.05)
+        nuisance_draw_fns.append(
+            lambda a_m, ny0=nuis_y0, nh=nuis_h: a_m.add_patch(
+                plt.Rectangle((0.01, ny0), 0.98, nh, transform=a_m.transAxes, facecolor="black", edgecolor="none")
+            )
+        )
+
+    # (c) Floating callout box + arrow pointing to inter-arm separation gap
+    if style.has_panel_callout_arrows and study.n_arms >= 2:
+        t_call = study.start_time + span_x * float(rng.uniform(0.40, 0.72))
+        y0_c = _eval_step_at(study.arms[0].times, _transform_y(study.arms[0].survival, style), t_call)
+        y1_c = _eval_step_at(study.arms[1].times, _transform_y(study.arms[1].survival, style), t_call)
+        y_mid_c = 0.5 * (y0_c + y1_c)
+        diff_pct = abs(y0_c - y1_c) * (1.0 if style.y_scale == "percent" else 100.0)
+        call_txt = f"Δ = {diff_pct:.1f}%" if rng.random() < 0.55 else "Log-rank P = 0.004"
+        tx_c = float(np.clip(t_call + span_x * (0.14 if t_call < study.start_time + 0.55 * span_x else -0.22), study.start_time + 0.05 * span_x, study.max_time - 0.12 * span_x))
+        ty_c = float(np.clip(y_mid_c + y_span * (0.14 if y_mid_c < style.y_min + 0.65 * y_span else -0.14), style.y_min + 0.12 * y_span, style.y_max - 0.12 * y_span))
+        c_ann = ax.annotate(
+            call_txt, xy=(t_call, y_mid_c), xytext=(tx_c, ty_c),
+            fontsize=style.font_size * 0.76, fontweight="bold", color="#222222",
+            bbox=dict(boxstyle="round,pad=0.25", facecolor="#FFFDE7", edgecolor="#555555", lw=0.7),
+            arrowprops=dict(arrowstyle="->", color="#222222", lw=1.0),
+            zorder=7.2,
+        )
+        inset_artists.append(c_ann)
+        nuisance_draw_fns.append(
+            lambda a_m, tc=t_call, ym=y_mid_c, x2=tx_c, y2=ty_c: a_m.plot([tc, x2], [ym, y2], color="black", linewidth=2.5)
+        )
+
     # 9. Risk Table (Below X-axis OR SAS Inside-Panel!)
     risk_cell_artists: dict[int, list] = {}
     risk_label_artists: dict[int, object] = {}
@@ -787,7 +1054,11 @@ def generate_python_sample(
             num_col = style.colors[arm.arm_id] if style.risk_table_colored_numbers else "#111111"
             row_arts, row_txts = [], []
             for j, rt in enumerate(study.risk_times):
-                txt = _fmt_int(study.risk_counts[arm.arm_id][j], style.risk_table_comma_thousands)
+                txt = _fmt_int(
+                    study.risk_counts[arm.arm_id][j],
+                    style.risk_table_comma_thousands,
+                    style.risk_table_space_thousands,
+                )
                 ca = ax.text(
                     rt, row_y, txt, fontsize=style.font_size * 0.72,
                     color=num_col, va="center", ha="center", zorder=7,
@@ -853,8 +1124,11 @@ def generate_python_sample(
             for gx in col_mids:
                 ax_tbl.plot([gx, gx], [-0.5, total_rows - 0.5], color="#444444", linewidth=0.55)
 
-        # Compact font when dense 15-17 columns!
-        tbl_fsize = style.font_size * (0.68 if len(study.risk_times) >= 12 else 0.78)
+        # Compact font when dense 12-17 columns or wide EHR 6-7 digit space-grouped counts!
+        n_rt_cols = len(study.risk_times)
+        tbl_fsize = style.font_size * (
+            0.60 if (n_rt_cols >= 12 or style.risk_table_space_thousands) else (0.70 if n_rt_cols >= 9 else 0.78)
+        )
 
         for idx, arm in enumerate(study.arms):
             row_y = total_rows - 1 - idx
@@ -866,10 +1140,12 @@ def generate_python_sample(
 
             if style.risk_table_label_mode == "text":
                 lbl_color = style.colors[arm.arm_id] if (style.engine != "py_monochrome" and rng.random() < 0.55) else "#111111"
-                wrapped_lbl = textwrap.fill(arm.label, width=22)
+                wrapped_lbl = textwrap.fill(arm.label, width=22, max_lines=2, placeholder="...")
+                lbl_x_gap = span_x * (0.058 if style.risk_table_space_thousands else 0.036)
+                lbl_fs = tbl_fsize * (0.90 if "\n" in wrapped_lbl else 1.0)
                 lbl_art = ax_tbl.text(
-                    x_pad_left - span_x * 0.02, row_y, wrapped_lbl,
-                    fontsize=tbl_fsize, color=lbl_color,
+                    x_pad_left - lbl_x_gap, row_y, wrapped_lbl,
+                    fontsize=lbl_fs, color=lbl_color,
                     va="center", ha="right", clip_on=False,
                 )
                 risk_label_artists[arm.arm_id] = lbl_art
@@ -890,7 +1166,11 @@ def generate_python_sample(
             num_color = style.colors[arm.arm_id] if style.risk_table_colored_numbers else "#111111"
             row_arts, row_txts = [], []
             for j, rt in enumerate(study.risk_times):
-                nr_s = _fmt_int(study.risk_counts[arm.arm_id][j], style.risk_table_comma_thousands)
+                nr_s = _fmt_int(
+                    study.risk_counts[arm.arm_id][j],
+                    style.risk_table_comma_thousands,
+                    style.risk_table_space_thousands,
+                )
                 if style.risk_table_style == "nrisk_cumevents":
                     txt = f"{nr_s} ({study.cum_events_at_risk[arm.arm_id][j]})"
                 elif style.risk_table_style == "nrisk_cumcensor":
@@ -920,7 +1200,11 @@ def generate_python_sample(
                 ry_ev = study.n_arms - 1 - idx - 0.35
                 ax_tbl.text(x_pad_left - span_x * 0.02, ry_ev, arm.label[:18], fontsize=tbl_fsize, color="#111111", va="center", ha="right", clip_on=False)
                 for j, rt in enumerate(study.risk_times):
-                    ev_s = _fmt_int(study.cum_events_at_risk[arm.arm_id][j], style.risk_table_comma_thousands)
+                    ev_s = _fmt_int(
+                        study.cum_events_at_risk[arm.arm_id][j],
+                        style.risk_table_comma_thousands,
+                        style.risk_table_space_thousands,
+                    )
                     ax_tbl.text(rt, ry_ev, ev_s, fontsize=tbl_fsize, color="#111111", va="center", ha="center")
 
     # Render full figure
@@ -970,12 +1254,19 @@ def generate_python_sample(
         y2=min(float(img_h), max(b.y2 for b in y_label_boxes + [panel_bbox])),
     )
 
-    legend_box = _bbox_mpl_to_img(legend_obj.get_window_extent(renderer=renderer), img_h) if legend_obj is not None else None
-    inset_boxes = [_bbox_mpl_to_img(art.get_window_extent(renderer=renderer), img_h) for art in inset_artists]
+    def _clip_box(b: BBox) -> BBox:
+        x1c = float(np.clip(b.x1, 0.0, float(img_w)))
+        y1c = float(np.clip(b.y1, 0.0, float(img_h)))
+        x2c = float(np.clip(b.x2, x1c, float(img_w)))
+        y2c = float(np.clip(b.y2, y1c, float(img_h)))
+        return BBox(x1=x1c, y1=y1c, x2=x2c, y2=y2c)
+
+    legend_box = _clip_box(_bbox_mpl_to_img(legend_obj.get_window_extent(renderer=renderer), img_h)) if legend_obj is not None else None
+    inset_boxes = [_clip_box(_bbox_mpl_to_img(art.get_window_extent(renderer=renderer), img_h)) for art in inset_artists]
     for ann in direct_label_artists:
-        inset_boxes.append(_bbox_mpl_to_img(ann.get_window_extent(renderer=renderer), img_h))
+        inset_boxes.append(_clip_box(_bbox_mpl_to_img(ann.get_window_extent(renderer=renderer), img_h)))
     if zoom_inset_ax is not None:
-        inset_boxes.append(_bbox_mpl_to_img(zoom_inset_ax.get_window_extent(renderer=renderer), img_h))
+        inset_boxes.append(_clip_box(_bbox_mpl_to_img(zoom_inset_ax.get_window_extent(renderer=renderer), img_h)))
 
     # Per-arm step coords, censoring keypoints, and legend swatch boxes (ignoring SPSS censored rows!)
     arms_meta: list[ArmGroundTruth] = []
@@ -1153,7 +1444,13 @@ def generate_python_sample(
 
     img = Image.fromarray(rgb, mode="RGB")
     img, arm_masks, nuisance_mask_opt, meta = apply_realistic_degradations(
-        img, arm_masks, nuisance_mask, meta, rng=rng, hard_case=hard_case
+        img,
+        arm_masks,
+        nuisance_mask,
+        meta,
+        rng=rng,
+        hard_case=hard_case,
+        vintage_scan=style.vintage_scan_degradation,
     )
     nuisance_final = (
         nuisance_mask_opt

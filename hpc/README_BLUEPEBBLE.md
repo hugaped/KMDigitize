@@ -133,3 +133,31 @@ Then from **Windows PowerShell** on your laptop:
 mkdir weights -Force
 scp hp17602@bp1-login.acrc.bris.ac.uk:/user/work/hp17602/KMDigitize/weights/*.onnx .\weights\
 ```
+
+---
+
+## Step 7: Sprint C (`v2.0`) Targeted Synthetic Expansion & Fine-Tuning
+
+Sprint C adds 40,000 targeted hard-case synthetic figures (`--profile sprint_c`, ~14–15 GB across 20 `.tar` shards) covering spineless `ggplot2`/`BMJ` panels, heavy/hatched 95% CI ribbons, vintage 1990s monochrome scans, bold in-panel negative distractors (colored top banners, embedded HR/summary tables with horizontal rules, arm-colored median/landmark drop-lines, callout arrows), dense/space-grouped EHR risk tables, and Nelson-Aalen Cumulative Hazard (`H(t) > 1.0`) + Stata leading-dot Y-ticks:
+
+```bash
+# 1. Generate 40,000 Sprint C shards (20 array tasks x 2,000 plots -> data/synth_v3_sprint_c/shards/)
+sbatch hpc/gen_data_sprint_c.slurm
+
+# 2. Once generation finishes, link existing baseline synth_v2 shards alongside Sprint C shards
+#    (60k baseline + 40k Sprint C = 100k mixed dataset, preventing catastrophic forgetting!)
+ln -sf /user/work/$USER/KMDigitize/data/synth_v2/shards/py_shard_*.tar \
+       /user/work/$USER/KMDigitize/data/synth_v3_sprint_c/shards/
+
+# 3. Fine-tune Stage 1 (warm-started from checkpoints/stage1/run/weights/best.pt)
+sbatch hpc/train_stage1_sprint_c.slurm
+
+# 4. Fine-tune Stage 3 (warm-started from checkpoints/stage3_v2/best.pt, lr=8e-5, pass1-prob=0.25)
+sbatch hpc/train_stage3_sprint_c.slurm
+
+# 5. Export updated FP32 ONNX weights
+python -m kmdigitize.ml.export_onnx \
+    --stage1-ckpt checkpoints/stage1_sprint_c/run/weights/best.pt \
+    --stage3-ckpt checkpoints/stage3_sprint_c/best.pt \
+    --img-width 1024 --img-height 512 --out-dir weights_v2
+```

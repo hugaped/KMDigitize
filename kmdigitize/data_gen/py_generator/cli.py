@@ -15,8 +15,8 @@ from kmdigitize.data_gen.sharding import write_sample_to_tar
 from kmdigitize.schema import load_sample_metadata, validate_sample_bundle
 
 
-def _worker_generate(args: tuple[int, str, int, float, list[str], float]) -> tuple[str, list[str]]:
-    idx, out_dir_str, seed, hard_prob, excl_list, cont_prob = args
+def _worker_generate(args: tuple[int, str, int, float, list[str], float, str, str | None]) -> tuple[str, list[str]]:
+    idx, out_dir_str, seed, hard_prob, excl_list, cont_prob, profile, force_arch = args
     rng = np.random.default_rng(seed + idx)
     sample_id = f"py_{idx:06d}"
     hard_case = bool(rng.random() < hard_prob)
@@ -27,13 +27,15 @@ def _worker_generate(args: tuple[int, str, int, float, list[str], float]) -> tup
         hard_case=hard_case,
         exclude_engines=set(excl_list) if excl_list else None,
         continuous_prob=cont_prob,
+        profile=profile,
+        force_archetype=force_arch,
     )
     errs = validate_sample_bundle(Path(out_dir_str) / sample_id)
     return sample_id, errs
 
 
-def _worker_generate_in_memory(args: tuple[int, int, float, list[str], float]):
-    idx, seed, hard_prob, excl_list, cont_prob = args
+def _worker_generate_in_memory(args: tuple[int, int, float, list[str], float, str, str | None]):
+    idx, seed, hard_prob, excl_list, cont_prob, profile, force_arch = args
     rng = np.random.default_rng(seed + idx)
     sample_id = f"py_{seed}_{idx:06d}"
     hard_case = bool(rng.random() < hard_prob)
@@ -44,6 +46,8 @@ def _worker_generate_in_memory(args: tuple[int, int, float, list[str], float]):
         hard_case=hard_case,
         exclude_engines=set(excl_list) if excl_list else None,
         continuous_prob=cont_prob,
+        profile=profile,
+        force_archetype=force_arch,
     )
     return sample_id, img, meta, arm_masks, censor_kps, nuis
 
@@ -162,6 +166,18 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--hard-case-prob", type=float, default=0.40)
     parser.add_argument("--continuous-prob", type=float, default=0.35, help="Fraction using continuous domain randomization")
+    parser.add_argument(
+        "--profile",
+        choices=["default", "sprint_c"],
+        default="default",
+        help="Sampling profile: 'default' (balanced v1.5) or 'sprint_c' (expanded Sprint C hard-case distribution)",
+    )
+    parser.add_argument(
+        "--force-archetype",
+        type=str,
+        default=None,
+        help="Optional Sprint C archetype name to force for deterministic QA galleries",
+    )
     parser.add_argument("--exclude-engine", action="append", default=[], help="Exclude preset(s) for Leave-One-Preset-Out tests")
     parser.add_argument("--tar-shard", type=Path, default=None, help="Write all samples into a single compact .tar shard (zero inode bloat!)")
     parser.add_argument("--verify-overlays", type=int, default=0, help="Render N visual overlay PNGs")
@@ -173,7 +189,10 @@ def main() -> None:
 
     if args.tar_shard is not None:
         args.tar_shard.parent.mkdir(parents=True, exist_ok=True)
-        tasks_m = [(i, args.seed, args.hard_case_prob, args.exclude_engine, args.continuous_prob) for i in range(args.n_samples)]
+        tasks_m = [
+            (i, args.seed, args.hard_case_prob, args.exclude_engine, args.continuous_prob, args.profile, args.force_archetype)
+            for i in range(args.n_samples)
+        ]
         with tarfile.open(args.tar_shard, "w") as tf:
             if args.workers > 1:
                 with ProcessPoolExecutor(max_workers=args.workers) as pool:
@@ -187,7 +206,10 @@ def main() -> None:
         return
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    tasks = [(i, str(args.out_dir), args.seed, args.hard_case_prob, args.exclude_engine, args.continuous_prob) for i in range(args.n_samples)]
+    tasks = [
+        (i, str(args.out_dir), args.seed, args.hard_case_prob, args.exclude_engine, args.continuous_prob, args.profile, args.force_archetype)
+        for i in range(args.n_samples)
+    ]
 
     all_errors: dict[str, list[str]] = {}
     if args.workers > 1:

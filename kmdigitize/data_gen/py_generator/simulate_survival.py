@@ -29,6 +29,38 @@ CLINICAL_LABEL_POOLS: list[list[str]] = [
     ["Placebo", "AZD1222", "ZF2001", "Active Vaccine", "Arm 5", "Arm 6"],
     ["Nivolumab + chemo (pCR)", "Chemo (pCR)", "Nivolumab + chemo (no pCR)", "Chemo (no pCR)", "Arm 5", "Arm 6"],
     ["Biomarker Positive", "Biomarker Negative", "Indeterminate", "Group 4", "Group 5", "Group 6"],
+    [
+        "Atezolizumab + bevacizumab + carboplatin + paclitaxel",
+        "Bevacizumab + carboplatin + paclitaxel",
+        "Atezolizumab + carboplatin + paclitaxel",
+        "Standard chemotherapy alone",
+        "Arm 5",
+        "Arm 6",
+    ],
+    [
+        "Pembrolizumab + pemetrexed-platinum (N=410)",
+        "Placebo + pemetrexed-platinum (N=206)",
+        "Monotherapy maintenance",
+        "Historical control",
+        "Arm 5",
+        "Arm 6",
+    ],
+    [
+        "GLP-1 receptor agonist (n=215,814)",
+        "SGLT2 inhibitor comparator (n=215,814)",
+        "DPP-4 inhibitor reference",
+        "Sulfonylurea cohort",
+        "Arm 5",
+        "Arm 6",
+    ],
+    [
+        "Alendronate 5-10 mg daily",
+        "Placebo control group",
+        "Raloxifene 60 mg daily",
+        "Raloxifene 120 mg daily",
+        "Arm 5",
+        "Arm 6",
+    ],
 ]
 
 
@@ -64,6 +96,7 @@ class SimulatedStudy:
     risk_counts: dict[int, list[int]]
     cum_events_at_risk: dict[int, list[int]]
     cum_censor_at_risk: dict[int, list[int]]
+    x_axis_ticks: list[float] = field(default_factory=list)
     difficulty_tags: list[str] = field(default_factory=list)
 
 
@@ -301,19 +334,48 @@ def _choose_nice_ticks(
     return [float(x) for x in np.linspace(0.0, max_time, n_ticks)]
 
 
-def simulate_study(rng: np.random.Generator, hard_case: bool = False) -> SimulatedStudy:
+def simulate_study(
+    rng: np.random.Generator,
+    hard_case: bool = False,
+    profile: str = "default",
+    force_archetype: Optional[str] = None,
+) -> SimulatedStudy:
     """Simulate a realistic multi-arm survival dataset spanning oncology & non-oncology domains."""
-    n_arms = int(rng.choice([1, 2, 3, 4, 5, 6], p=[0.11, 0.48, 0.20, 0.13, 0.05, 0.03]))
+    if force_archetype == "hard_risk_table":
+        n_arms = int(rng.choice([2, 3, 4, 5], p=[0.30, 0.35, 0.25, 0.10]))
+    elif force_archetype == "vintage_scan":
+        n_arms = int(rng.choice([2, 3], p=[0.78, 0.22]))
+    else:
+        n_arms = int(rng.choice([1, 2, 3, 4, 5, 6], p=[0.11, 0.48, 0.20, 0.13, 0.05, 0.03]))
 
-    # Domain-inspired regime (oncology standard, high-survival ortho/registry, low-event vaccine/osteo, age-axis)
-    cohort_mode = str(
-        rng.choice(
-            ["standard", "low_event_high_surv", "large_registry", "age_axis", "landmark_start"],
-            p=[0.54, 0.22, 0.12, 0.06, 0.06],
+    # Domain-inspired regime (oncology standard, high-survival ortho/registry, low-event vaccine/osteo, age-axis, EHR mega-cohort)
+    if force_archetype == "hard_risk_table" and rng.random() < 0.45:
+        cohort_mode = "ehr_mega_cohort"
+    elif force_archetype == "vintage_scan" and rng.random() < 0.65:
+        cohort_mode = "low_event_high_surv"
+    elif force_archetype == "cumhaz_stata":
+        cohort_mode = "standard"
+    elif profile == "sprint_c":
+        cohort_mode = str(
+            rng.choice(
+                ["standard", "low_event_high_surv", "large_registry", "ehr_mega_cohort", "age_axis", "landmark_start"],
+                p=[0.46, 0.24, 0.10, 0.10, 0.05, 0.05],
+            )
         )
-    )
+    else:
+        cohort_mode = str(
+            rng.choice(
+                ["standard", "low_event_high_surv", "large_registry", "ehr_mega_cohort", "age_axis", "landmark_start"],
+                p=[0.52, 0.22, 0.11, 0.03, 0.06, 0.06],
+            )
+        )
 
-    if cohort_mode == "large_registry":
+    ehr_display_scale = 1
+    if cohort_mode == "ehr_mega_cohort":
+        # Simulate exact 2,500-4,000 IPD trajectories and scale displayed counts to 100k-1.5M EHR cohorts!
+        n1 = int(rng.integers(2200, 3800))
+        ehr_display_scale = int(rng.integers(40, 380))
+    elif cohort_mode == "large_registry":
         # Full exact large-N simulation (1,200 - 6,000) so IPD, KM step heights, and comma risk tables match identically!
         n1 = int(rng.integers(1200, 6000))
     else:
@@ -352,6 +414,31 @@ def simulate_study(rng: np.random.Generator, hard_case: bool = False) -> Simulat
 
     span = max_time - start_time
     risk_times = _choose_nice_ticks(start_time, max_time, rng)
+    x_axis_ticks = list(risk_times)
+
+    # Optional dense sub-tick risk table (e.g. 1-month or 3-month RT beneath coarser major X-axis ticks!)
+    # Avoid pairing 15+ dense sub-tick columns with 7-digit EHR mega-cohort numbers so cells never collide.
+    dense_subtick_prob = 0.55 if force_archetype == "hard_risk_table" else (0.20 if profile == "sprint_c" else 0.06)
+    max_dense_cols = 9 if cohort_mode == "ehr_mega_cohort" else 17
+    is_dense_subtick = False
+    if (
+        start_time == 0.0
+        and 5 <= len(risk_times) <= 9
+        and rng.random() < dense_subtick_prob
+    ):
+        # Insert midpoint columns into risk_times while keeping x_axis_ticks at major ticks
+        diffs = np.diff(risk_times)
+        if np.allclose(diffs, diffs[0], rtol=1e-3) and diffs[0] >= 2.0:
+            half_step = 0.5 * float(diffs[0])
+            if abs(half_step - round(half_step)) < 1e-6:
+                dense_rt: list[float] = []
+                for j_rt in range(len(risk_times) - 1):
+                    dense_rt.append(float(risk_times[j_rt]))
+                    dense_rt.append(float(round(risk_times[j_rt] + half_step, 4)))
+                dense_rt.append(float(risk_times[-1]))
+                if len(dense_rt) <= max_dense_cols:
+                    risk_times = dense_rt
+                    is_dense_subtick = True
 
     cens_regime = str(rng.choice(["none", "low", "moderate", "heavy"], p=[0.08, 0.24, 0.42, 0.26]))
     if cens_regime == "none":
@@ -372,13 +459,21 @@ def simulate_study(rng: np.random.Generator, hard_case: bool = False) -> Simulat
         difficulty_tags.append("nonzero_x_start")
     elif cohort_mode == "large_registry":
         difficulty_tags.append("large_n_registry")
+    elif cohort_mode == "ehr_mega_cohort":
+        difficulty_tags.append("ehr_mega_cohort")
+    if is_dense_subtick:
+        difficulty_tags.append("dense_subtick_rt")
 
     force_crossing = hard_case and n_arms >= 2 and (not is_age_axis) and rng.random() < 0.42
     force_delayed_sep = (not force_crossing) and hard_case and n_arms >= 2 and rng.random() < 0.35
     discrete_visits = hard_case and rng.random() < 0.16
     include_flat_100_arm = hard_case and n_arms >= 3 and rng.random() < 0.20
 
-    pool = CLINICAL_LABEL_POOLS[int(rng.integers(0, len(CLINICAL_LABEL_POOLS)))]
+    if force_archetype == "hard_risk_table" and rng.random() < 0.60:
+        long_pools = [p for p in CLINICAL_LABEL_POOLS if max(len(x) for x in p[:n_arms]) >= 26]
+        pool = long_pools[int(rng.integers(0, len(long_pools)))]
+    else:
+        pool = CLINICAL_LABEL_POOLS[int(rng.integers(0, len(CLINICAL_LABEL_POOLS)))]
     arm_labels = pool[:n_arms]
 
     same_dist = rng.random() < 0.35
@@ -400,9 +495,9 @@ def simulate_study(rng: np.random.Generator, hard_case: bool = False) -> Simulat
         difficulty_tags.append("flat_100_arm")
 
     for arm_id in range(n_arms):
-        n_disp = arm_ns[arm_id]
-        n_sim = n_disp
-        scale_factor = 1.0
+        n_sim = arm_ns[arm_id]
+        scale_factor = float(ehr_display_scale)
+        n_disp = int(round(n_sim * scale_factor))
 
         if include_flat_100_arm and arm_id == n_arms - 1:
             # Zero-event arm staying completely flat at 1.0 (like CheckMate 816 Chemo pCR!)
@@ -506,5 +601,6 @@ def simulate_study(rng: np.random.Generator, hard_case: bool = False) -> Simulat
         risk_counts=risk_counts,
         cum_events_at_risk=cum_events_at_risk,
         cum_censor_at_risk=cum_censor_at_risk,
+        x_axis_ticks=x_axis_ticks,
         difficulty_tags=difficulty_tags,
     )
