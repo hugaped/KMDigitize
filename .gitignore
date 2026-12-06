@@ -37,4 +37,5 @@ benchmarks/pmc_domains/
 benchmarks/pmc_expansion/
 benchmarks/external_blind/
 benchmarks/external_holdout_v2/
+benchmarks/external_holdout_v3/
 !benchmarks/audit_taxonomy.csv

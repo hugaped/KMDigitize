@@ -95,17 +95,34 @@ def _allocate_cens_to_steps(
         if len(ticks) >= est_c:
             idx = np.round(np.linspace(0, len(ticks) - 1, est_c)).astype(int)
             c_times = ticks[idx]
-        else:
-            extra = est_c - len(ticks)
-            u_fill = t_lo + (np.arange(1, extra + 1, dtype=np.float64) * span / (extra + 1.0))
-            c_times = np.sort(np.concatenate([ticks, u_fill]))
+            step_idx = np.clip(np.searchsorted(step_times, c_times, side="right") - 1, 0, n_bins - 1)
+            return np.bincount(step_idx, minlength=n_bins).astype(np.int64)
+        extra = est_c - len(ticks)
+        tick_idx = np.clip(np.searchsorted(step_times, ticks, side="right") - 1, 0, n_bins - 1)
+        c_step = np.bincount(tick_idx, minlength=n_bins).astype(np.int64)
     else:
-        c_times = t_lo + (np.arange(1, est_c + 1, dtype=np.float64) * span / (est_c + 1.0))
+        extra = est_c
 
-    step_idx = np.searchsorted(step_times, c_times, side="right") - 1
-    step_idx = np.clip(step_idx, 0, n_bins - 1)
-    for si in step_idx:
-        c_step[si] += 1
+    if extra <= 2000:
+        u_fill = t_lo + (np.arange(1, extra + 1, dtype=np.float64) * span / (extra + 1.0))
+        u_idx = np.clip(np.searchsorted(step_times, u_fill, side="right") - 1, 0, n_bins - 1)
+        c_step += np.bincount(u_idx, minlength=n_bins).astype(np.int64)
+    else:
+        # Exact O(n_bins) count of uniform points t_lo + k * span / (extra + 1) in each step bin (zero O(N) alloc!)
+        def _count_lt(x_arr: np.ndarray) -> np.ndarray:
+            r = (x_arr - t_lo) * float(extra + 1) / span
+            return np.clip(np.ceil(r - 1e-12) - 1.0, 0.0, float(extra)).astype(np.int64)
+
+        if n_bins == 1:
+            c_step[0] += extra
+        else:
+            edges = step_times[1:]
+            cum_before = _count_lt(edges)
+            bin_counts = np.empty(n_bins, dtype=np.int64)
+            bin_counts[0] = cum_before[0]
+            bin_counts[1:-1] = np.diff(cum_before)
+            bin_counts[-1] = extra - cum_before[-1]
+            c_step += np.maximum(bin_counts, 0)
     return c_step
 
 
@@ -126,9 +143,12 @@ def _prepare_curve(
     if len(s) > 0:
         if div > 1.0:
             s = s / div
-        elif float(np.max(s)) > 1.05:
+        elif curve_type not in ("cumhaz", "cumulative_hazard") and float(np.max(s)) > 1.05:
             s = s / 100.0
-    if curve_type in ("cuminc", "cumulative_incidence"):
+    if curve_type in ("cumhaz", "cumulative_hazard"):
+        # Exact Nelson-Aalen relation: S(t) = exp(-H(t)), supporting H(t) > 1.0 cleanly
+        s = np.exp(-np.maximum(s, 0.0))
+    elif curve_type in ("cuminc", "cumulative_incidence"):
         s = 1.0 - s
     s = np.clip(s, 0.0, 1.0)
 
@@ -207,10 +227,14 @@ def reconstruct_ipd_guyot(
             rt_warnings.append("Non-monotonic risk table counts detected; clamping to non-increasing.")
             nr_arr = np.minimum.accumulate(np.maximum(nr_arr, 0))
         n_init = int(nr_arr[0])
+        if n_init > 50_000_000:
+            raise ValueError(f"Implausible starting N={n_init:,} exceeds safety limit (50,000,000).")
         # Anchor exact risk-table timepoints into (t_s, s_vals) so interval boundaries align cleanly
         t_s, s_vals = _insert_risk_anchors(t_s, s_vals, rt_arr)
     else:
         n_init = int(n_init_fallback if n_init_fallback is not None else 100)
+        if n_init > 50_000_000:
+            raise ValueError(f"Implausible starting N={n_init:,} exceeds safety limit (50,000,000).")
         rt_arr = np.array([eff_start], dtype=np.float64)
         nr_arr = np.array([n_init], dtype=np.int64)
 
@@ -381,32 +405,31 @@ def reconstruct_ipd_guyot(
     km_hat[lo_last : hi_last + 1] = km_tail
     n_hat[lo_last : hi_last + 2] = n_tail_arr
 
-    # Assemble individual participant event & censoring rows
-    ipd_times: list[float] = []
-    ipd_status: list[int] = []
+    # Assemble individual participant event & censoring rows via vectorized np.repeat (O(N) C-speed, low RAM)
+    ev_mask = d > 0
+    ev_t = np.repeat(t_s[ev_mask], d[ev_mask]) if np.any(ev_mask) else np.empty(0, dtype=np.float64)
+    ev_s = np.ones(len(ev_t), dtype=np.int32)
 
-    for k in range(K):
-        if d[k] > 0:
-            ipd_times.extend([float(t_s[k])] * int(d[k]))
-            ipd_status.extend([1] * int(d[k]))
-        if cens_per_step[k] > 0:
-            # Place censored observations midway between t_s[k] and t_s[k+1] (or at t_s[k] if last)
-            t_c = float(0.5 * (t_s[k] + t_s[k + 1])) if k + 1 < K else float(t_s[k])
-            ipd_times.extend([t_c] * int(cens_per_step[k]))
-            ipd_status.extend([0] * int(cens_per_step[k]))
+    mid_t = np.empty(K, dtype=np.float64)
+    if K > 1:
+        mid_t[:-1] = 0.5 * (t_s[:-1] + t_s[1:])
+    if K > 0:
+        mid_t[-1] = t_s[-1]
+    ce_mask = cens_per_step > 0
+    ce_t = np.repeat(mid_t[ce_mask], cens_per_step[ce_mask]) if np.any(ce_mask) else np.empty(0, dtype=np.float64)
+    ce_s = np.zeros(len(ce_t), dtype=np.int32)
 
     # Remaining survivors at end of follow-up are administratively censored at t_max
-    n_remaining = max(0, n_init - len(ipd_times))
-    if n_remaining > 0:
-        ipd_times.extend([t_max] * n_remaining)
-        ipd_status.extend([0] * n_remaining)
+    n_remaining = max(0, n_init - len(ev_t) - len(ce_t))
+    rem_t = np.full(n_remaining, t_max, dtype=np.float64) if n_remaining > 0 else np.empty(0, dtype=np.float64)
+    rem_s = np.zeros(n_remaining, dtype=np.int32)
 
     ipd_df = pd.DataFrame(
         {
             "arm_id": arm_id,
             "arm_label": arm_label,
-            "time": np.asarray(ipd_times, dtype=np.float64),
-            "status": np.asarray(ipd_status, dtype=np.int32),
+            "time": np.concatenate([ev_t, ce_t, rem_t]),
+            "status": np.concatenate([ev_s, ce_s, rem_s]),
         }
     )
 

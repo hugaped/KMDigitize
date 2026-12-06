@@ -302,8 +302,9 @@ def _load_pred_curves(
     y_scale: Optional[str] = None,
     pred_curve_type: Optional[str] = None,
     gt_curve_type: str = "survival",
+    is_cumhaz: bool = False,
 ) -> dict[int, dict[str, Any]]:
-    """Parse exported `curves.csv` into per-arm proportion [0,1] curves keyed by arm_id."""
+    """Parse exported `curves.csv` into per-arm proportion [0,1] (or native H(t) for cumhaz) curves keyed by arm_id."""
     if curves_df is None or curves_df.empty:
         return {}
     out: dict[int, dict[str, Any]] = {}
@@ -315,9 +316,12 @@ def _load_pred_curves(
         div = y_scale_divisor(y_scale)
         if div > 1.0:
             v = v / div
-        elif y_scale is None and v.size > 0 and float(np.nanmax(v)) > 1.5:
+        elif y_scale is None and not is_cumhaz and v.size > 0 and float(np.nanmax(v)) > 1.5:
             v = v / 100.0
-        v = np.clip(v, 0.0, 1.0)
+        if is_cumhaz:
+            v = np.maximum(v, 0.0)
+        else:
+            v = np.clip(v, 0.0, 1.0)
         # If pipeline auto-detected opposite curve_type from GT, values in curves.csv are still raw
         # calibrated Y values on the figure axis, so keep them directly in native plotted Y!
         out[aid] = {"arm_id": aid, "arm_label": lbl, "time": t, "value": v}
@@ -737,7 +741,14 @@ def compute_tier_b_hr(
     if pc_act is None or pc_ref is None:
         return None, False
 
-    pred_ct = str(summary.get("curve_type") or fig_spec.get("curve_type") or "survival")
+    cal_b = summary.get("calibration") or {}
+    pred_ct = str(
+        summary.get("effective_curve_type")
+        or ("cumhaz" if (summary.get("curve_type") == "cuminc" and cal_b.get("is_cumhaz")) else None)
+        or summary.get("curve_type")
+        or fig_spec.get("curve_type")
+        or "survival"
+    )
     pred_rt = summary.get("risk_table")
     arm_match_by_id = {int(m["arm_id"]): m for m in (summary.get("arm_matches") or []) if "arm_id" in m}
 
@@ -801,14 +812,24 @@ def compute_tier_b_hr(
             m = t <= float(x_max) + 1e-6
             if int(np.sum(m)) >= 2:
                 t, v = t[m], v[m]
-        # Inject paper-reported N whenever OCR did not recover a usable risk table
+        # Inject paper-reported N whenever OCR did not recover a usable risk table;
+        # sanitize non-monotonic/KM-impossible interior OCR cells consistently with Stage 4!
         n_fallback = int(gt_arm.get("n") or 100)
         tot_ev = gt_arm.get("tot_events")
+        eff_nr: Optional[list[Optional[int]]] = list(nr) if nr is not None else None
+        if rtimes is not None and eff_nr is not None and len(t) >= 2:
+            from kmdigitize.ml.stage2_ocr.risk_table import sanitize_risk_row_with_curve
+            from kmdigitize.reconstruction.guyot import _prepare_curve
+
+            t_chk, s_chk = _prepare_curve(t, v, curve_type=pred_ct, y_scale="proportion")
+            san_nr, san_w = sanitize_risk_row_with_curve(rtimes, eff_nr, t_chk, s_chk)
+            if san_w:
+                eff_nr = san_nr
         res = reconstruct_ipd_constrained(
             t,
             v,
             risk_times=rtimes,
-            n_risk=nr,
+            n_risk=eff_nr,
             total_events=tot_ev,
             n_init_fallback=n_fallback,
             arm_id=aid,
@@ -929,7 +950,14 @@ def evaluate_figure_detailed(
     )
 
     ref_curves = _load_ref_curves(fig_spec, base_dir)
-    pred_curves = _load_pred_curves(curves_df, y_scale=y_scale, pred_curve_type=pred_ct, gt_curve_type=gt_ct)
+    is_cumhaz_pred = bool(cal.get("is_cumhaz", False) or summary.get("effective_curve_type") == "cumhaz")
+    pred_curves = _load_pred_curves(
+        curves_df,
+        y_scale=y_scale,
+        pred_curve_type=pred_ct,
+        gt_curve_type=gt_ct,
+        is_cumhaz=is_cumhaz_pred,
+    )
 
     # 1. Match GT arms to direct predicted arms (using curve proximity when curves exist)
     gt_to_pred_id: dict[str, int] = {}
@@ -1892,9 +1920,18 @@ def _load_saved_figure_outputs(
         return None, None, None
     summary = json.loads(s_path.read_text(encoding="utf-8"))
     ipd_path = fig_dir / "ipd.csv"
+    ipd_gz_path = fig_dir / "ipd.csv.gz"
     curves_path = fig_dir / "curves.csv"
-    ipd_df = pd.read_csv(ipd_path) if ipd_path.exists() else None
-    curves_df = pd.read_csv(curves_path) if curves_path.exists() else None
+    if ipd_path.exists() and ipd_path.stat().st_size > 0:
+        ipd_df = pd.read_csv(ipd_path)
+    elif ipd_gz_path.exists() and ipd_gz_path.stat().st_size > 0:
+        ipd_df = pd.read_csv(ipd_gz_path)
+    else:
+        ipd_df = None
+    try:
+        curves_df = pd.read_csv(curves_path) if (curves_path.exists() and curves_path.stat().st_size > 2) else None
+    except pd.errors.EmptyDataError:
+        curves_df = None
     return summary, ipd_df, curves_df
 
 

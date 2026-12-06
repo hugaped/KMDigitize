@@ -74,6 +74,69 @@ def _hamilton_apportion(weights: np.ndarray, total: int) -> np.ndarray:
     return floors
 
 
+MAX_RECONSTRUCT_N = 50_000_000
+_UNIFORM_GRID_CAP = 1000
+
+
+def _uniform_fill_grid(n_pts: int, t_lo: float, hi_safe: float) -> tuple[np.ndarray, np.ndarray]:
+    """Return compact (timestamps, integer_counts) for ``n_pts`` uniform censorings in (t_lo, hi_safe).
+
+    When ``n_pts <= _UNIFORM_GRID_CAP`` (all typical clinical trials), returns exact individual timestamps
+    with count=1 each (bit-for-bit identical to classic spacing). For large EHR/registry cohorts
+    (N up to millions), apportions counts evenly onto ``_UNIFORM_GRID_CAP`` uniform grid timestamps so
+    downstream KM refitting and Cox PH stay O(1000) instead of iterating over millions of distinct floats.
+    """
+    if n_pts <= 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int64)
+    span = max(hi_safe - t_lo, 0.0)
+    if span <= 1e-9:
+        return np.array([t_lo], dtype=np.float64), np.array([n_pts], dtype=np.int64)
+    if n_pts <= _UNIFORM_GRID_CAP:
+        grid = t_lo + (np.arange(1, n_pts + 1, dtype=np.float64) * span / (n_pts + 1.0))
+        return grid, np.ones(n_pts, dtype=np.int64)
+    grid = t_lo + (np.arange(1, _UNIFORM_GRID_CAP + 1, dtype=np.float64) * span / (_UNIFORM_GRID_CAP + 1.0))
+    q, rem = divmod(n_pts, _UNIFORM_GRID_CAP)
+    counts = np.full(_UNIFORM_GRID_CAP, q, dtype=np.int64)
+    if rem > 0:
+        # Spread remainder evenly across the grid
+        idx = np.round(np.linspace(0, _UNIFORM_GRID_CAP - 1, rem)).astype(np.int64)
+        counts[idx] += 1
+    return grid, counts
+
+
+def _fast_cum_c_for_interval(
+    n_cens: int,
+    t_lo: float,
+    t_hi: float,
+    step_times: np.ndarray,
+    in_int_ticks: np.ndarray,
+    eps: float = 1e-5,
+) -> np.ndarray:
+    """Compute exact ``cum_c = searchsorted(c_times, step_times, side='left')`` in O(len(step_times)) without O(N) alloc."""
+    n_steps = len(step_times)
+    if n_cens <= 0 or n_steps == 0:
+        return np.zeros(n_steps, dtype=np.int64)
+    hi_safe = max(t_lo, t_hi - eps)
+    span = max(hi_safe - t_lo, 0.0)
+    if span <= 1e-9:
+        return np.where(step_times > t_lo, n_cens, 0).astype(np.int64)
+
+    ticks = np.clip(in_int_ticks, t_lo, hi_safe)
+    n_ticks = len(ticks)
+    if n_ticks == 0:
+        grid, counts = _uniform_fill_grid(n_cens, t_lo, hi_safe)
+        pref = np.concatenate(([0], np.cumsum(counts)))
+        return pref[np.searchsorted(grid, step_times, side="left")].astype(np.int64)
+    if n_ticks < n_cens:
+        c_ticks = np.searchsorted(ticks, step_times, side="left").astype(np.int64)
+        grid, counts = _uniform_fill_grid(n_cens - n_ticks, t_lo, hi_safe)
+        pref = np.concatenate(([0], np.cumsum(counts)))
+        return c_ticks + pref[np.searchsorted(grid, step_times, side="left")].astype(np.int64)
+    # n_ticks >= n_cens (ticks is small, typically <= few hundred) -> exact direct placement
+    c_t = _place_censor_times_in_interval(n_cens, t_lo, t_hi, in_int_ticks, None, eps=eps)
+    return np.searchsorted(c_t, step_times, side="left").astype(np.int64)
+
+
 def _place_censor_times_in_interval(
     n_cens: int,
     t_lo: float,
@@ -124,18 +187,42 @@ def _place_censor_times_in_interval(
         else:
             extra = n_cens - n_ticks
             if rng is None:
-                fill = t_lo + (np.arange(1, extra + 1, dtype=np.float64) * span / (extra + 1.0))
+                grid, counts = _uniform_fill_grid(extra, t_lo, hi_safe)
+                fill = np.repeat(grid, counts)
+            elif extra > _UNIFORM_GRID_CAP:
+                grid = np.sort(rng.uniform(t_lo, hi_safe, size=_UNIFORM_GRID_CAP))
+                q, rem = divmod(extra, _UNIFORM_GRID_CAP)
+                counts = np.full(_UNIFORM_GRID_CAP, q, dtype=np.int64)
+                if rem > 0:
+                    counts[:rem] += 1
+                fill = np.repeat(grid, counts)
             else:
                 fill = rng.uniform(t_lo, hi_safe, size=extra)
             chosen = np.sort(np.concatenate([ticks, fill]))
 
         if rng is not None:
-            jitter = rng.normal(0.0, 0.015 * span, size=n_cens)
-            chosen = np.sort(np.clip(chosen + jitter, t_lo, hi_safe))
+            if n_cens <= _UNIFORM_GRID_CAP:
+                jitter = rng.normal(0.0, 0.015 * span, size=n_cens)
+                chosen = np.sort(np.clip(chosen + jitter, t_lo, hi_safe))
+            else:
+                uniq_v, uniq_c = np.unique(chosen, return_counts=True)
+                jitter = rng.normal(0.0, 0.015 * span, size=len(uniq_v))
+                uniq_j = np.sort(np.clip(uniq_v + jitter, t_lo, hi_safe))
+                chosen = np.repeat(uniq_j, uniq_c)
         return chosen
 
     if rng is None:
-        return t_lo + (np.arange(1, n_cens + 1, dtype=np.float64) * span / (n_cens + 1.0))
+        grid, counts = _uniform_fill_grid(n_cens, t_lo, hi_safe)
+        return np.repeat(grid, counts)
+
+    if n_cens > _UNIFORM_GRID_CAP:
+        u = np.sort(rng.uniform(0.02, 0.98, size=_UNIFORM_GRID_CAP))
+        grid = t_lo + u * span
+        q, rem = divmod(n_cens, _UNIFORM_GRID_CAP)
+        counts = np.full(_UNIFORM_GRID_CAP, q, dtype=np.int64)
+        if rem > 0:
+            counts[:rem] += 1
+        return np.repeat(grid, counts)
 
     u = np.sort(rng.uniform(0.02, 0.98, size=n_cens))
     return t_lo + u * span
@@ -177,8 +264,10 @@ def _fit_events_exact_km(
     s_prev_end: float,
     step_times: np.ndarray,
     step_survs: np.ndarray,
-    c_times: np.ndarray,
+    c_times: Optional[np.ndarray],
     d_target: Optional[int],
+    cum_c_override: Optional[np.ndarray] = None,
+    total_c_override: Optional[int] = None,
 ) -> tuple[np.ndarray, float, float, bool]:
     """Solve step event counts via exact inverted-KM recursion, optionally constrained to `sum(d) == d_target`.
 
@@ -189,12 +278,16 @@ def _fit_events_exact_km(
     while strictly preserving risk-set feasibility.
     """
     n_steps = len(step_times)
-    total_c = len(c_times)
+    total_c = int(total_c_override) if total_c_override is not None else (len(c_times) if c_times is not None else 0)
     if n_steps == 0:
         ok = (d_target is None or d_target == 0) and (total_c <= n_start)
         return np.zeros(0, dtype=np.int64), 0.0, s_prev_end, ok
 
-    cum_c = np.searchsorted(c_times, step_times, side="left")
+    if cum_c_override is not None:
+        cum_c = cum_c_override
+    else:
+        assert c_times is not None
+        cum_c = np.searchsorted(c_times, step_times, side="left")
 
     # 1. Exact unconstrained inverted-KM forward pass
     d_vec = np.zeros(n_steps, dtype=np.int64)
@@ -269,6 +362,34 @@ def _fit_events_exact_km(
                     d_vec[k] = max(0, max_here)
                 cur_cum += int(d_vec[k])
         rem = int(d_target) - int(d_vec.sum())
+
+    # 2b. Water-filling cap guard if bulk add got heavily clipped by intermediate capacity constraints
+    if rem > 48:
+        for _ in range(4):
+            if rem <= 48:
+                break
+            cum_d = np.cumsum(d_vec)
+            slack = cap_cum - cum_d
+            min_slack_suffix = np.minimum.accumulate(slack[::-1])[::-1]
+            avail = np.where(min_slack_suffix > 0)[0]
+            if len(avail) == 0:
+                return d_vec, float("inf"), s_cur, False
+            chunk = min(rem - 8, int(min_slack_suffix[avail[0]]))
+            if chunk <= 0:
+                break
+            add_w = np.maximum(n_before[avail], 1.0)
+            add_vec = _hamilton_apportion(add_w, chunk)
+            d_vec[avail] += add_vec
+            cur_cum = 0
+            for k in range(n_steps):
+                max_here = int(cap_cum[k]) - cur_cum
+                if d_vec[k] > max_here:
+                    d_vec[k] = max(0, max_here)
+                cur_cum += int(d_vec[k])
+            new_rem = int(d_target) - int(d_vec.sum())
+            if new_rem == rem:
+                break
+            rem = new_rem
 
     # 3. Exact greedy +-1 coordinate refinement minimizing interval KM SSE
     if rem != 0:
@@ -376,30 +497,46 @@ def _solve_interval_exact(
             cand_cs = coarse
 
     best_loss = float("inf")
-    best_ev_t = np.array([], dtype=np.float64)
-    best_c_t = np.array([], dtype=np.float64)
+    best_d_vec: Optional[np.ndarray] = None
     best_s_end = s_prev_end
     best_c_cand = c_guess
+    evaluated_cs: set[int] = set()
 
     sub_seed = int(rng.integers(0, 2**31 - 1)) if rng is not None else None
+    use_fast_cum = (rng is None) and (in_int_scores is None or len(in_int_ticks) < delta)
 
     def _eval_candidates(c_list: list[int]) -> None:
-        nonlocal best_loss, best_ev_t, best_c_t, best_s_end, best_c_cand
+        nonlocal best_loss, best_d_vec, best_s_end, best_c_cand
         for c_cand in c_list:
+            if c_cand in evaluated_cs:
+                continue
+            evaluated_cs.add(c_cand)
             d_cand = delta - c_cand
-            local_rng = np.random.default_rng(sub_seed) if sub_seed is not None else None
-            c_times = _place_censor_times_in_interval(
-                c_cand, t_lo, t_hi, in_int_ticks, local_rng, in_int_scores=in_int_scores, eps=eps
-            )
-
-            d_vec, sq_err, s_cur, feasible = _fit_events_exact_km(
-                n_start=n_start,
-                s_prev_end=s_prev_end,
-                step_times=step_times,
-                step_survs=step_survs,
-                c_times=c_times,
-                d_target=d_cand,
-            )
+            if use_fast_cum and (len(in_int_ticks) <= c_cand or in_int_scores is None):
+                cum_c = _fast_cum_c_for_interval(c_cand, t_lo, t_hi, step_times, in_int_ticks, eps=eps)
+                d_vec, sq_err, s_cur, feasible = _fit_events_exact_km(
+                    n_start=n_start,
+                    s_prev_end=s_prev_end,
+                    step_times=step_times,
+                    step_survs=step_survs,
+                    c_times=None,
+                    d_target=d_cand,
+                    cum_c_override=cum_c,
+                    total_c_override=c_cand,
+                )
+            else:
+                local_rng = np.random.default_rng(sub_seed) if sub_seed is not None else None
+                c_times = _place_censor_times_in_interval(
+                    c_cand, t_lo, t_hi, in_int_ticks, local_rng, in_int_scores=in_int_scores, eps=eps
+                )
+                d_vec, sq_err, s_cur, feasible = _fit_events_exact_km(
+                    n_start=n_start,
+                    s_prev_end=s_prev_end,
+                    step_times=step_times,
+                    step_survs=step_survs,
+                    c_times=c_times,
+                    d_target=d_cand,
+                )
             if not feasible:
                 continue
 
@@ -415,13 +552,7 @@ def _solve_interval_exact(
                 best_loss = loss
                 best_s_end = s_cur
                 best_c_cand = c_cand
-                ev_list: list[float] = []
-                for k in range(n_steps):
-                    if d_vec[k] > 0:
-                        t_ev = min(float(step_times[k]), max(t_lo, t_hi - eps))
-                        ev_list.extend([t_ev] * int(d_vec[k]))
-                best_ev_t = np.asarray(ev_list, dtype=np.float64)
-                best_c_t = c_times
+                best_d_vec = d_vec.copy()
 
     _eval_candidates(cand_cs)
     if fixed_censors is None and fixed_events is None and delta > 80:
@@ -429,12 +560,29 @@ def _solve_interval_exact(
         lo_c = max(0, c_guess - rad)
         hi_c = min(delta, c_guess + rad)
         if hi_c - lo_c > 220:
-            stride = max(1, (hi_c - lo_c) // 90)
-            fine_lo = max(lo_c, best_c_cand - stride)
-            fine_hi = min(hi_c, best_c_cand + stride)
-            _eval_candidates(list(range(fine_lo, fine_hi + 1)))
+            # Logarithmic multi-level coarse-to-fine zoom (<= ~220 total evals even for N = 3,000,000!)
+            cur_stride = max(1, (hi_c - lo_c) // 90)
+            while cur_stride > 1:
+                fine_lo = max(lo_c, best_c_cand - cur_stride)
+                fine_hi = min(hi_c, best_c_cand + cur_stride)
+                next_stride = max(1, (fine_hi - fine_lo) // 40)
+                zoom_cands = sorted(
+                    set(list(range(fine_lo, fine_hi + 1, next_stride)) + [best_c_cand, fine_hi])
+                )
+                _eval_candidates(zoom_cands)
+                if next_stride >= cur_stride:
+                    break
+                cur_stride = next_stride
 
-    if best_loss == float("inf"):
+    if best_loss < float("inf") and best_d_vec is not None:
+        t_ev_vec = np.minimum(step_times, max(t_lo, t_hi - eps))
+        pos = best_d_vec > 0
+        best_ev_t = np.repeat(t_ev_vec[pos], best_d_vec[pos]) if np.any(pos) else np.empty(0, dtype=np.float64)
+        local_rng = np.random.default_rng(sub_seed) if sub_seed is not None else None
+        best_c_t = _place_censor_times_in_interval(
+            best_c_cand, t_lo, t_hi, in_int_ticks, local_rng, in_int_scores=in_int_scores, eps=eps
+        )
+    else:
         # Guaranteed feasible fallback: events at step_times, censorings after last event before t_hi
         d_fb = max(0, delta - c_guess)
         if fixed_events is not None:
@@ -442,11 +590,9 @@ def _solve_interval_exact(
         elif fixed_censors is not None:
             d_fb = int(np.clip(delta - fixed_censors, 0, delta))
         d_vec = _hamilton_apportion(log_drops, d_fb)
-        ev_list = []
-        for k in range(n_steps):
-            if d_vec[k] > 0:
-                ev_list.extend([min(float(step_times[k]), max(t_lo, t_hi - eps))] * int(d_vec[k]))
-        best_ev_t = np.asarray(ev_list, dtype=np.float64)
+        t_ev_vec = np.minimum(step_times, max(t_lo, t_hi - eps))
+        pos = d_vec > 0
+        best_ev_t = np.repeat(t_ev_vec[pos], d_vec[pos]) if np.any(pos) else np.empty(0, dtype=np.float64)
         c_rem = delta - len(best_ev_t)
         c_lo = float(best_ev_t.max()) if len(best_ev_t) > 0 else t_lo
         best_c_t = _place_censor_times_in_interval(c_rem, c_lo, t_hi, np.array([]), rng, eps=eps)
@@ -518,34 +664,52 @@ def _solve_tail_interval(
         )
         best_loss = float("inf")
         best_d = np.zeros(n_steps, dtype=np.int64)
-        best_c = np.array([], dtype=np.float64)
+        best_c_cand = c_anchor
+        use_fast_t = (rng is None) and (tail_scores is None)
         for c_cand in cand_cs:
-            local_rng = np.random.default_rng(sub_seed) if sub_seed is not None else None
-            c_t = _place_censor_times_in_interval(
-                c_cand, t_tail_start, t_end + eps, tail_ticks, local_rng, in_int_scores=tail_scores, eps=eps
-            )
-            d_vec, sq_err, _, ok = _fit_events_exact_km(
-                n_start=n_tail,
-                s_prev_end=s_cur,
-                step_times=tail_t,
-                step_survs=tail_s,
-                c_times=c_t,
-                d_target=d_target,
-            )
+            if use_fast_t:
+                cum_c = _fast_cum_c_for_interval(c_cand, t_tail_start, t_end + eps, tail_t, tail_ticks, eps=eps)
+                d_vec, sq_err, _, ok = _fit_events_exact_km(
+                    n_start=n_tail,
+                    s_prev_end=s_cur,
+                    step_times=tail_t,
+                    step_survs=tail_s,
+                    c_times=None,
+                    d_target=d_target,
+                    cum_c_override=cum_c,
+                    total_c_override=c_cand,
+                )
+            else:
+                local_rng = np.random.default_rng(sub_seed) if sub_seed is not None else None
+                c_t = _place_censor_times_in_interval(
+                    c_cand, t_tail_start, t_end + eps, tail_ticks, local_rng, in_int_scores=tail_scores, eps=eps
+                )
+                d_vec, sq_err, _, ok = _fit_events_exact_km(
+                    n_start=n_tail,
+                    s_prev_end=s_cur,
+                    step_times=tail_t,
+                    step_survs=tail_s,
+                    c_times=c_t,
+                    d_target=d_target,
+                )
             if not ok:
                 continue
             loss = (sq_err / n_steps) + 1e-9 * abs(c_cand - c_anchor) / float(max(n_tail, 1))
             if loss < best_loss:
                 best_loss = loss
                 best_d = d_vec
-                best_c = c_t
+                best_c_cand = c_cand
 
         if best_loss < float("inf"):
-            ev_list: list[float] = []
-            for k in range(n_steps):
-                if best_d[k] > 0:
-                    ev_list.extend([float(tail_t[k])] * int(best_d[k]))
-            return np.asarray(ev_list, dtype=np.float64), best_c
+            local_rng = np.random.default_rng(sub_seed) if sub_seed is not None else None
+            best_c = _place_censor_times_in_interval(
+                best_c_cand, t_tail_start, t_end + eps, tail_ticks, local_rng, in_int_scores=tail_scores, eps=eps
+            )
+            pos = best_d > 0
+            return (
+                np.repeat(tail_t[pos], best_d[pos]) if np.any(pos) else np.empty(0, dtype=np.float64),
+                best_c,
+            )
 
     # General tail (no total_events): prefer detected tail ticks, else Guyot average censoring rate
     if len(tail_ticks) > 0:
@@ -597,11 +761,11 @@ def _solve_tail_interval(
         )
         best_c = np.array([], dtype=np.float64)
 
-    ev_list = []
-    for k in range(n_steps):
-        if best_d[k] > 0:
-            ev_list.extend([float(tail_t[k])] * int(best_d[k]))
-    return np.asarray(ev_list, dtype=np.float64), best_c
+    pos = best_d > 0
+    return (
+        np.repeat(tail_t[pos], best_d[pos]) if np.any(pos) else np.empty(0, dtype=np.float64),
+        best_c,
+    )
 
 
 def _pava_nonincreasing(y: np.ndarray) -> np.ndarray:
@@ -736,6 +900,9 @@ def reconstruct_ipd_constrained(
         nr_arr = np.array([n_init], dtype=np.int64)
         nr_mon = nr_arr.copy()
 
+    if n_init > MAX_RECONSTRUCT_N:
+        raise ValueError(f"Implausible starting N={n_init:,} exceeds safety limit ({MAX_RECONSTRUCT_N:,}).")
+
     if censor_times is not None and len(censor_times) > 0:
         c_raw = np.asarray(censor_times, dtype=np.float64)
         c_order = np.argsort(c_raw, kind="mergesort")
@@ -748,8 +915,10 @@ def reconstruct_ipd_constrained(
         cens_ticks = np.array([], dtype=np.float64)
         cens_scores_sorted = None
 
-    all_times: list[float] = []
-    all_status: list[int] = []
+    time_chunks: list[np.ndarray] = []
+    status_chunks: list[np.ndarray] = []
+    n_obs_so_far = 0
+    events_so_far = 0
     s_cur = 1.0
     eps = max(1e-6, 1e-6 * max(t_max, 1.0))
     cens_before_tail = 0
@@ -794,10 +963,15 @@ def reconstruct_ipd_constrained(
             fixed_censors=per_int_ce[i] if i < len(per_int_ce) else None,
             eps=eps,
         )
-        all_times.extend(ev_t.tolist())
-        all_status.extend([1] * len(ev_t))
-        all_times.extend(c_t.tolist())
-        all_status.extend([0] * len(c_t))
+        if len(ev_t) > 0:
+            time_chunks.append(ev_t)
+            status_chunks.append(np.ones(len(ev_t), dtype=np.int32))
+            n_obs_so_far += len(ev_t)
+            events_so_far += len(ev_t)
+        if len(c_t) > 0:
+            time_chunks.append(c_t)
+            status_chunks.append(np.zeros(len(c_t), dtype=np.int32))
+            n_obs_so_far += len(c_t)
         cens_before_tail += len(c_t)
 
     # Final open tail interval [rt_arr[-1], t_max]
@@ -815,7 +989,6 @@ def reconstruct_ipd_constrained(
 
         prev_span = max(rt_arr[-1] - rt_arr[0], 1e-6) if n_int > 1 else 1.0
         avg_rate = float(cens_before_tail) / prev_span if n_int > 1 else 0.0
-        events_so_far = int(sum(all_status))
         rem_tot_ev = max(0, int(total_events) - events_so_far) if total_events is not None else None
 
         ev_tail, c_tail = _solve_tail_interval(
@@ -833,24 +1006,30 @@ def reconstruct_ipd_constrained(
             rng=rng,
             eps=eps,
         )
-        all_times.extend(ev_tail.tolist())
-        all_status.extend([1] * len(ev_tail))
-        all_times.extend(c_tail.tolist())
-        all_status.extend([0] * len(c_tail))
+        if len(ev_tail) > 0:
+            time_chunks.append(ev_tail)
+            status_chunks.append(np.ones(len(ev_tail), dtype=np.int32))
+            n_obs_so_far += len(ev_tail)
+        if len(c_tail) > 0:
+            time_chunks.append(c_tail)
+            status_chunks.append(np.zeros(len(c_tail), dtype=np.int32))
+            n_obs_so_far += len(c_tail)
 
         # Remaining survivors administratively censored at max(t_max, t_tail_start)
         t_admin = max(t_max, t_tail_start)
-        n_rem = max(0, n_init - len(all_times))
+        n_rem = max(0, n_init - n_obs_so_far)
         if n_rem > 0:
-            all_times.extend([t_admin] * n_rem)
-            all_status.extend([0] * n_rem)
+            time_chunks.append(np.full(n_rem, t_admin, dtype=np.float64))
+            status_chunks.append(np.zeros(n_rem, dtype=np.int32))
 
+    times_arr = np.concatenate(time_chunks) if time_chunks else np.empty(0, dtype=np.float64)
+    status_arr = np.concatenate(status_chunks) if status_chunks else np.empty(0, dtype=np.int32)
     ipd_df = pd.DataFrame(
         {
             "arm_id": arm_id,
             "arm_label": arm_label,
-            "time": np.asarray(all_times, dtype=np.float64),
-            "status": np.asarray(all_status, dtype=np.int32),
+            "time": times_arr,
+            "status": status_arr,
         }
     )
 

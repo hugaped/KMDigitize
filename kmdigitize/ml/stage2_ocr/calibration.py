@@ -24,6 +24,9 @@ _PER_1K_RE = re.compile(
     r"(?:(?:\bper\s+|/\s*)[1lI][\s,\.]?[0oO]{3}\b|\bper\s+thousand\b|\b[1lI][\s,][0oO]{3}\s+(?:women|men|patients|persons|subjects|people|person[- ]?years))",
     re.IGNORECASE,
 )
+_PCT_TITLE_RE = re.compile(r"(?:\(\s*%\s*\)|%|\bpercent(?:age)?\b)", re.IGNORECASE)
+_CUMHAZ_TITLE_RE = re.compile(r"(?:\bcumulative\s+(?:event\s+)?hazards?\b|\bnelson[\s\-–]+aalen\b)", re.IGNORECASE)
+_TRAILING_DOT_INT_RE = re.compile(r"^\s*\d+\.\s*$")
 
 
 def y_scale_divisor(y_scale: Optional[str]) -> float:
@@ -54,6 +57,18 @@ def detect_y_scale_from_title(title_text: str) -> Optional[str]:
     return None
 
 
+def detect_percent_from_title(title_text: str) -> bool:
+    """Return True if Y-axis title explicitly denotes percentage units (e.g. 'Cumulative incidence (%)')."""
+    s = (title_text or "").strip()
+    return bool(s and _PCT_TITLE_RE.search(s))
+
+
+def detect_cumhaz_from_title(title_text: str) -> bool:
+    """Return True if Y-axis title explicitly denotes Nelson-Aalen cumulative hazard H(t)."""
+    s = (title_text or "").strip()
+    return bool(s and _CUMHAZ_TITLE_RE.search(s))
+
+
 @dataclass
 class TickObservation:
     """One paired tick-spine pixel coordinate and OCR text label."""
@@ -82,6 +97,12 @@ class AxisCalibration:
     warnings: list[str] = field(default_factory=list)
     x_inlier_mask: list[bool] = field(default_factory=list)
     y_inlier_mask: list[bool] = field(default_factory=list)
+    is_cumhaz: bool = False
+
+    @property
+    def is_fallback(self) -> bool:
+        """True when either axis fell back to a heuristic default instead of a valid RANSAC fit."""
+        return bool(self.x_residual_px >= 90.0 or self.y_residual_px >= 90.0)
 
     def px_to_data(self, px_x: np.ndarray | float, px_y: np.ndarray | float) -> tuple[np.ndarray, np.ndarray]:
         t = self.x_slope * np.asarray(px_x, dtype=np.float64) + self.x_intercept
@@ -248,19 +269,110 @@ def calibrate_axes(
             x_px_list.append(o.px)
             x_val_list.append(v)
 
-    y_px_list, y_val_list, pct_flags = [], [], []
+    y_px_list, y_val_list, pct_flags, y_raw_list = [], [], [], []
     for o in y_obs:
         v, has_p = parse_tick_number(o.raw_text) if o.parsed_value is None else (o.parsed_value, o.has_percent)
         if v is not None:
             y_px_list.append(o.px)
             y_val_list.append(v)
             pct_flags.append(has_p)
+            y_raw_list.append(o.raw_text)
 
     # Image x increases right (+1); image y increases downward so survival decreases (+y_px -> -1)
     xs, xi, x_res, x_mask, x_fb = _fit_ransac_huber_1d(np.asarray(x_px_list), np.asarray(x_val_list), expected_sign=+1)
-    ys, yi, y_res, y_mask, y_fb = _fit_ransac_huber_1d(np.asarray(y_px_list), np.asarray(y_val_list), expected_sign=-1)
+    y_px_arr = np.asarray(y_px_list, dtype=np.float64)
+    y_val_arr = np.asarray(y_val_list, dtype=np.float64)
+    ys, yi, y_res, y_mask, y_fb = _fit_ransac_huber_1d(y_px_arr, y_val_arr, expected_sign=-1)
     x_in = int(x_mask.sum())
     y_in = int(y_mask.sum())
+
+    # Stata leading-decimal recovery (e.g. '.2, .4, .6, .8, 1' or '0, .25, .5, .75, 1'):
+    # CRNN frequently drops leading '.' or flips it to trailing '6.', '2.', causing '1' at top to be rejected
+    # and shifting the scale by 10x into percent. Recover ONLY under airtight linear proof!
+    if not any(pct_flags) and len(y_px_list) >= 3:
+        top_idx = int(np.argmin(y_px_arr))
+        bot_idx = int(np.argmax(y_px_arr))
+        n_trail_dot = sum(1 for raw in y_raw_list if _TRAILING_DOT_INT_RE.match(raw or ""))
+        cand_stata = y_val_arr.copy()
+        n_converted = 0
+        for k_i, (val_k, raw_k) in enumerate(zip(y_val_list, y_raw_list)):
+            if k_i == top_idx and abs(val_k - 1.0) <= 1e-6:
+                continue
+            if abs(val_k) <= 1e-6:
+                continue
+            if abs(val_k - round(val_k)) <= 1e-6:
+                iv = int(round(val_k))
+                if 1 <= iv <= 99 and (iv <= 9 or iv % 5 == 0):
+                    cand_stata[k_i] = float(f"0.{iv}")
+                    n_converted += 1
+        if n_converted >= 2:
+            s_ys, s_yi, s_res, s_mask, s_fb = _fit_ransac_huber_1d(y_px_arr, cand_stata, expected_sign=-1)
+            s_in = int(s_mask.sum())
+            # Proof 1: top tick is '1' and was rejected raw, but converting middle ticks yields strictly more linear inliers
+            top_is_one = abs(y_val_list[top_idx] - 1.0) <= 1e-6
+            proof_top_one = (
+                top_is_one
+                and not bool(y_mask[top_idx])
+                and bool(s_mask[top_idx])
+                and not s_fb
+                and s_in > y_in
+                and s_in >= 3
+                and s_res <= 1.5
+            )
+            # Proof 2: >=2 literal trailing-dot ticks ('6.', '2.', '5.'), no ticks >= 10 except multiples of 5 <= 95,
+            # no interior '1' below higher ticks (which proves an integer 0, 1, 2, ..., 8 scale, never Stata .2..1!),
+            # and converted decimals fit cleanly with >= raw inliers
+            all_small_stata = all(
+                abs(v) <= 1e-6 or (abs(v - round(v)) <= 1e-6 and (int(round(v)) <= 9 or int(round(v)) in (25, 50, 75)))
+                for v in y_val_list
+            )
+            has_non_top_one = any(
+                abs(v - 1.0) <= 1e-6 and k_i != top_idx for k_i, v in enumerate(y_val_list)
+            )
+            proof_trail_dot = (
+                n_trail_dot >= 2
+                and all_small_stata
+                and not has_non_top_one
+                and not s_fb
+                and s_in >= max(3, y_in)
+                and s_res <= 1.5
+                and (bot_idx != top_idx)
+            )
+            if proof_top_one or proof_trail_dot:
+                ys, yi, y_res, y_mask, y_fb = s_ys, s_yi, s_res, s_mask, s_fb
+                y_in = s_in
+                y_val_list = cand_stata.tolist()
+                y_val_arr = cand_stata
+                warnings.append("Recovered Stata leading-decimal Y-ticks (e.g. .2..1.0)")
+
+    # Sparse 3-tick top-of-axis break tie-break (e.g. 0.0, 10.0 // 100.0):
+    # RANSAC 2-of-3 tie defaults to wider pixel span (0..100), inflating the lower segment by 6-10x!
+    force_pct_from_top_cap = False
+    if len(y_px_list) == 3 and y_in == 2 and not y_fb:
+        ord_y = np.argsort(y_px_arr)  # top (smallest px) -> mid -> bot (largest px)
+        i_top, i_mid, i_bot = int(ord_y[0]), int(ord_y[1]), int(ord_y[2])
+        v_top, v_mid, v_bot = float(y_val_arr[i_top]), float(y_val_arr[i_mid]), float(y_val_arr[i_bot])
+        px_top, px_mid, px_bot = float(y_px_arr[i_top]), float(y_px_arr[i_mid]), float(y_px_arr[i_bot])
+        if (
+            v_top > v_mid > v_bot >= -1e-6
+            and (abs(v_top - 100.0) <= 1e-3 or abs(v_top - 1.0) <= 1e-3)
+            and (v_top - v_mid) / max(v_mid - v_bot, 1e-6) >= 4.0
+            and (px_bot - px_mid) / max(px_bot - px_top, 1.0) >= 0.35
+            and bool(y_mask[i_top])
+            and not bool(y_mask[i_mid])
+        ):
+            new_slope = (v_mid - v_bot) / (px_mid - px_bot)
+            new_intercept = v_bot - new_slope * px_bot
+            ys, yi, y_res = float(new_slope), float(new_intercept), 0.0
+            y_mask = np.zeros(3, dtype=bool)
+            y_mask[i_mid] = True
+            y_mask[i_bot] = True
+            y_in = 2
+            if abs(v_top - 100.0) <= 1e-3:
+                force_pct_from_top_cap = True
+            warnings.append(
+                f"Top-of-axis break detected (cap {v_top:g} excluded; linear calibration on {v_bot:g}..{v_mid:g})"
+            )
 
     # H3: Compute y_scale strictly over RANSAC INLIERS so a rejected OCR outlier (e.g. '1.0' -> '10')
     # cannot flip a [0, 1] proportion axis into 'percent'! Any inlier > 1.05 cannot be a [0, 1] proportion
@@ -268,7 +380,7 @@ def calibrate_axes(
     y_inlier_vals = [v for v, ok in zip(y_val_list, y_mask.tolist()) if ok]
     y_inlier_pcts = [p for p, ok in zip(pct_flags, y_mask.tolist()) if ok]
     max_y = max(y_inlier_vals) if y_inlier_vals else 1.0
-    y_scale = "percent" if (any(y_inlier_pcts) or max_y > 1.05) else "proportion"
+    y_scale = "percent" if (force_pct_from_top_cap or any(y_inlier_pcts) or max_y > 1.05) else "proportion"
 
     # Detect broken y-axis (lone 0 tick rejected below a tight linear upper scale, e.g. 0 // 50..100)
     y_outlier_vals = [v for v, ok in zip(y_val_list, y_mask.tolist()) if not ok]

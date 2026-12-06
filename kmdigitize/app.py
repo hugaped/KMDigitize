@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 from PIL import Image, ImageDraw
 
-from kmdigitize.ml.stage2_ocr.calibration import TickObservation, parse_tick_number
+from kmdigitize.ml.stage2_ocr.calibration import TickObservation, parse_tick_number, y_scale_divisor
 from kmdigitize.ml.stage2_ocr.risk_table import ParsedRiskTable
 from kmdigitize.pdf_scanner import (
     CandidateKMFigure,
@@ -35,6 +35,7 @@ from kmdigitize.pdf_scanner import (
 from kmdigitize.pipeline import (
     DigitizationState,
     KMDigitizePipeline,
+    _effective_curve_type,
     export_outputs,
     render_qc_overlay,
 )
@@ -481,9 +482,14 @@ def build_qc_plotly_figure(
             km = fit_kaplan_meier(res.ipd["time"].to_numpy(), res.ipd["status"].to_numpy(), start_time=state.start_time)
             kt = km["times"]
             ks = km["survival"]
-            ky = (1.0 - ks) if state.curve_type == "cuminc" else ks
-            if y_scale == "percent":
-                ky = ky * 100.0
+            eff_ct = _effective_curve_type(state)
+            if eff_ct == "cumhaz":
+                ky = -np.log(np.clip(ks, 1e-12, 1.0))
+            elif eff_ct == "cuminc":
+                ky = 1.0 - ks
+            else:
+                ky = ks
+            ky = ky * y_scale_divisor(y_scale)
             px_x, px_y = state.calibration.data_to_px(kt, ky)
             arm_col = color_by_arm_id.get(res.arm_id, OVERLAY_PALETTE[idx % len(OVERLAY_PALETTE)])
             arm_dash = dash_by_arm_id.get(res.arm_id, dash_styles[idx % len(dash_styles)])
@@ -1450,9 +1456,14 @@ def build_qc_viewer_payload(state: DigitizationState, state_rev: int = 0) -> dic
             km = fit_kaplan_meier(res.ipd["time"].to_numpy(), res.ipd["status"].to_numpy(), start_time=state.start_time)
             kt = km["times"]
             ks = km["survival"]
-            ky = (1.0 - ks) if state.curve_type == "cuminc" else ks
-            if y_scale == "percent":
-                ky = ky * 100.0
+            eff_ct = _effective_curve_type(state)
+            if eff_ct == "cumhaz":
+                ky = -np.log(np.clip(ks, 1e-12, 1.0))
+            elif eff_ct == "cuminc":
+                ky = 1.0 - ks
+            else:
+                ky = ks
+            ky = ky * y_scale_divisor(y_scale)
             px_x, px_y = state.calibration.data_to_px(kt, ky)
             pts_r = [[round(float(x), 1), round(float(y), 1)] for x, y in zip(px_x.tolist(), px_y.tolist())]
             reconstructed.append(
@@ -2655,7 +2666,7 @@ def _render_compact_summary_bar(state: DigitizationState, elapsed_s: float) -> s
     pills = [
         ("Status", status_lbl, status_bg, status_fg),
         ("Engine", engine_txt, "#EDF2F7", "#1B263B"),
-        ("Mode", f"{state.curve_type} (t₀={state.start_time:g})", "#EDF2F7", "#1B263B"),
+        ("Mode", f"{_effective_curve_type(state)} (t₀={state.start_time:g})", "#EDF2F7", "#1B263B"),
         ("Arms", str(len(state.extracted_arms)), "#EDF2F7", "#1B263B"),
         ("Axis Calib", cal_txt, "#EDF2F7", "#1B263B"),
         ("Time", f"{elapsed_s:.1f}s", "#EDF2F7", "#1B263B"),
@@ -3818,6 +3829,17 @@ def run_streamlit_app() -> None:
             key=f"rt_use_cens_{w_pfx}",
             help="Uncheck if noisy gridlines or dense symbols produced spurious censoring ticks on this figure.",
         )
+        cur_is_cumhaz = bool(state.calibration is not None and getattr(state.calibration, "is_cumhaz", False))
+        edit_is_cumhaz = (
+            opt_r1.checkbox(
+                "Nelson-Aalen Cumulative Hazard Y-axis (S(t) = exp(-H(t)))",
+                value=cur_is_cumhaz,
+                key=f"rt_cumhaz_{w_pfx}",
+                help="Enable when Y-axis plots cumulative hazard H(t) rather than cumulative incidence 1 - S(t).",
+            )
+            if edit_ct == "cuminc"
+            else False
+        )
         has_aux_mat = state.risk_table is not None and state.risk_table.aux_matrix is not None
         edit_aux_kind: Optional[str] = state.risk_table.aux_kind if state.risk_table is not None else None
         if has_aux_mat:
@@ -3859,6 +3881,8 @@ def run_streamlit_app() -> None:
                     and len(state.risk_table.interval_events_matrix) == len(new_rt.n_risk_matrix)
                 ):
                     new_rt.interval_events_matrix = state.risk_table.interval_events_matrix
+            if state.calibration is not None:
+                state.calibration.is_cumhaz = bool(edit_is_cumhaz and edit_ct == "cuminc")
             t_ed = time.perf_counter()
             pipe.recompute_from_edits(
                 state,
