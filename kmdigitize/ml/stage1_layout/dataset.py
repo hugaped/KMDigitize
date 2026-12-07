@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from kmdigitize.data_gen.sharding import ShardedSampleIndex
+from kmdigitize.data_gen.sharding import ShardedSampleIndex, _sample_id_hash_unit, split_indices_by_sample_id
 from kmdigitize.schema import BBox, SampleMetadata
 
 LAYOUT_CLASSES: list[str] = [
@@ -99,27 +99,35 @@ def export_yolo_dataset(
     if n_total == 0:
         raise FileNotFoundError(f"No samples (.tar shards or meta.json) found under {data_root}")
 
-    rng = np.random.default_rng(seed)
-    order = rng.permutation(n_total)
+    train_indices, val_indices = split_indices_by_sample_id(
+        index, val_fraction=val_fraction, salt=f"kmdigitize_stage1_{seed}"
+    )
     if max_samples is not None and max_samples < n_total:
-        order = order[:max_samples]
+        # Subsample deterministically across all shards via secondary sample_id hash (preserving exact split membership)
+        ord_salt = f"kmdigitize_stage1_order_{seed}"
+        train_indices = sorted(train_indices, key=lambda i: _sample_id_hash_unit(index.sample_id_at(i), salt=ord_salt))
+        val_indices = sorted(val_indices, key=lambda i: _sample_id_hash_unit(index.sample_id_at(i), salt=ord_salt))
+        n_val_cap = max(1, int(round(max_samples * val_fraction))) if max_samples > 1 and val_indices else 0
+        n_val_cap = min(n_val_cap, len(val_indices))
+        n_tr_cap = min(max_samples - n_val_cap, len(train_indices))
+        train_indices = train_indices[:n_tr_cap]
+        val_indices = val_indices[:n_val_cap]
 
-    n_use = len(order)
-    n_val = max(1, int(round(n_use * val_fraction))) if n_use > 1 else 0
-    val_positions = set(range(n_use - n_val, n_use))
+    ordered_with_split: list[tuple[int, str]] = (
+        [(idx, "train") for idx in train_indices] + [(idx, "val") for idx in val_indices]
+    )
 
     for split in ("train", "val"):
         (yolo_out / "images" / split).mkdir(parents=True, exist_ok=True)
         (yolo_out / "labels" / split).mkdir(parents=True, exist_ok=True)
 
     # Group tar-backed samples by shard so each .tar is streamed sequentially once
-    # (20-50x faster on GPFS/Lustre while preserving the exact deterministic train/val split).
+    # (20-50x faster on GPFS/Lustre while preserving the exact sample_id-hash train/val split).
     tar_plans: dict[Path, dict[str, tuple[int, str, str, str]]] = {}
     dir_plans: list[tuple[int, str, Path]] = []
 
-    for pos, idx in enumerate(order):
+    for pos, (idx, split) in enumerate(ordered_with_split):
         entry = index.entries[int(idx)]
-        split = "val" if pos in val_positions else "train"
         if entry[0] == "dir":
             dir_plans.append((pos, split, entry[1]))
         else:

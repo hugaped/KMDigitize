@@ -7,9 +7,15 @@ name = "kmdigitize"
 version = "0.1.0"
 description = "ML-powered Kaplan-Meier curve digitizer and Guyot IPD reconstruction toolkit"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 authors = [
     { name = "Hugo Pedder", email = "hugo.pedder@bristol.ac.uk" }
+]
+classifiers = [
+    "License :: OSI Approved :: GNU Affero General Public License v3 (AGPLv3)",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
 ]
 dependencies = [
     "numpy>=1.26",

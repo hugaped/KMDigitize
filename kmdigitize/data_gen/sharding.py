@@ -7,7 +7,9 @@ so 200,000 samples occupy only 200 files/inodes and stage cleanly to node-local 
 from __future__ import annotations
 
 from collections import OrderedDict
+import hashlib
 import io
+import json
 import os
 import tarfile
 from pathlib import Path
@@ -166,6 +168,30 @@ class ShardedSampleIndex:
     def __len__(self) -> int:
         return len(self.entries)
 
+    def sample_id_at(self, idx: int) -> str:
+        """Return stable sample_id for index ``idx`` without loading images or masks."""
+        entry = self.entries[idx]
+        if entry[0] == "tar":
+            return str(entry[2])
+        sdir: Path = entry[1]
+        mp = sdir / "meta.json"
+        if mp.exists():
+            try:
+                data = json.loads(mp.read_text(encoding="utf-8"))
+                sid = data.get("sample_id")
+                if sid:
+                    return str(sid)
+            except Exception:
+                pass
+        return str(sdir.name)
+
+    def shard_name_at(self, idx: int) -> str:
+        """Return parent shard filename (for .tar) or directory name (for loose dirs)."""
+        entry = self.entries[idx]
+        if entry[0] == "tar":
+            return str(Path(entry[1]).name)
+        return str(Path(entry[1]).parent.name)
+
     def _get_raw_handle(self, tp: Path) -> BinaryIO:
         self._ensure_pid_handles()
         fh = self._raw_handles.get(tp)
@@ -249,3 +275,45 @@ class ShardedSampleIndex:
             else np.zeros((meta.image_height, meta.image_width), dtype=np.uint8)
         )
         return img, meta, arm_masks, censor_kps, nuis
+
+
+def _sample_id_hash_unit(sample_id: str, salt: str = "kmdigitize_v1") -> float:
+    """Map a sample_id deterministically into [0.0, 1.0) via BLAKE2b (order- & dataset-size invariant)."""
+    digest = hashlib.blake2b(f"{salt}:{sample_id}".encode("utf-8"), digest_size=8).digest()
+    return float(int.from_bytes(digest, "big")) / float(1 << 64)
+
+
+def split_indices_by_sample_id(
+    index: ShardedSampleIndex,
+    val_fraction: float = 0.05,
+    salt: str = "kmdigitize_v1",
+) -> tuple[list[int], list[int]]:
+    """Deterministically partition ``index`` into ``(train_indices, val_indices)`` by ``sample_id`` hash.
+
+    Invariant to dataset growth (e.g. expanding from 60k baseline shards to 100k mixed baseline + Sprint C
+    shards): no existing sample ever moves between train and val when new shards are added.
+    """
+    n = len(index)
+    if n == 0:
+        return [], []
+    if n == 1:
+        return [0], []
+
+    frac = float(np.clip(val_fraction, 0.0, 1.0))
+    hashed: list[tuple[float, int]] = [
+        (_sample_id_hash_unit(index.sample_id_at(i), salt=salt), i) for i in range(n)
+    ]
+    val_indices = [i for h, i in hashed if h < frac]
+    train_indices = [i for h, i in hashed if h >= frac]
+
+    # Small-dataset safeguard (e.g. tiny unit/smoke tests where probabilistic hash may leave one side empty)
+    if frac > 0.0 and not val_indices:
+        min_i = min(hashed, key=lambda x: x[0])[1]
+        val_indices = [min_i]
+        train_indices = [i for i in train_indices if i != min_i]
+    elif frac < 1.0 and not train_indices:
+        max_i = max(hashed, key=lambda x: x[0])[1]
+        train_indices = [max_i]
+        val_indices = [i for i in val_indices if i != max_i]
+
+    return train_indices, val_indices

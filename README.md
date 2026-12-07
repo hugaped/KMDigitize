@@ -190,3 +190,9 @@ KMDigitize/
 
 - **Python generator (`kmdigitize-gen`):** Vectorized multi-style synthetic KM/cumulative incidence dataset generator under `kmdigitize/data_gen/py_generator/`.
 - **Original R simulator (`SimulatePlot.R`, `SimulateKMdat.R`, `PlotKM.R`, `KMFunctions.R`):** Generates randomised `survminer`/`ggplot2` survival figures paired with ground-truth `(Time, Survival)` CSVs (`source("SimulatePlot.R")`).
+
+---
+
+## License
+
+KMDigitize is released under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](LICENSE) for details.
