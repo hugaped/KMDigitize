@@ -157,7 +157,9 @@ def fit_kaplan_meier(
         elif surv >= 1.0:
             lo, hi = 1.0, 1.0
         else:
-            lo, hi = 0.0, 0.0
+            # Match R survival::survfit: confidence limits at S == 0 are undefined (NaN), not 0.0,
+            # so Brookmeyer-Crowley upper median CIs are never falsely closed by a terminal drop to 0!
+            lo, hi = float("nan"), float("nan")
 
         if abs(t - start_time) < 1e-12:
             out_surv[0] = surv

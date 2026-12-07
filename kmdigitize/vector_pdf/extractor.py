@@ -25,7 +25,10 @@ from kmdigitize.ml.stage2_ocr.calibration import (
     AxisCalibration,
     TickObservation,
     calibrate_axes,
+    detect_cumhaz_from_title,
+    detect_y_scale_from_title,
     parse_tick_number,
+    y_scale_divisor,
 )
 from kmdigitize.schema import BBox
 
@@ -288,16 +291,18 @@ def _build_step_curve_from_segments(
     h_segs = [s for s in arm_segs if s.is_horizontal]
     v_segs = [s for s in arm_segs if s.is_vertical]
 
-    # Identify censoring ticks: short vertical marks touching (centered, upward, or downward) a horizontal plateau
-    # without bridging two distinct plateau levels
-    horiz_levels = [s.mid_y for s in h_segs]
+    # Identify censoring ticks: short vertical marks touching (centered, upward, or downward) a locally
+    # overlapping horizontal plateau without bridging two distinct plateau levels (X-local check, C4 fix).
+    h_spans = [(min(s.x0, s.x1), max(s.x0, s.x1), s.mid_y) for s in h_segs]
     censor_candidates: list[VectorSegment] = []
     step_v_segs: list[VectorSegment] = []
     for vs in v_segs:
         y_top, y_bot = min(vs.y0, vs.y1), max(vs.y0, vs.y1)
-        near_top = any(abs(hy - y_top) <= 1.2 for hy in horiz_levels)
-        near_bot = any(abs(hy - y_bot) <= 1.2 for hy in horiz_levels)
-        near_mid = any(abs(hy - vs.mid_y) <= 1.2 for hy in horiz_levels)
+        vx = vs.mid_x
+        local_hy = [hy for xl, xr, hy in h_spans if (xl - 2.0) <= vx <= (xr + 2.0)]
+        near_top = any(abs(hy - y_top) <= 1.2 for hy in local_hy)
+        near_bot = any(abs(hy - y_bot) <= 1.2 for hy in local_hy)
+        near_mid = any(abs(hy - vs.mid_y) <= 1.2 for hy in local_hy)
         touches_one_level = (near_mid or near_top or near_bot) and not (near_top and near_bot)
         if touches_one_level and vs.dy <= 14.0:
             censor_candidates.append(vs)
@@ -334,9 +339,13 @@ def _build_step_curve_from_segments(
                 pts_y.extend([ym, ym])
 
     t_arr, y_arr = calib.px_to_data(np.asarray(pts_x), np.asarray(pts_y))
-    if calib.y_scale == "percent":
-        y_arr = y_arr / 100.0
-    y_arr = np.clip(y_arr, 0.0, 1.0)
+    y_div = y_scale_divisor(calib.y_scale)
+    if y_div > 1.0:
+        y_arr = y_arr / y_div
+    if getattr(calib, "is_cumhaz", False):
+        y_arr = np.maximum(y_arr, 0.0)
+    else:
+        y_arr = np.clip(y_arr, 0.0, 1.0)
     return t_arr, y_arr, censor_candidates
 
 
@@ -423,6 +432,43 @@ def extract_km_from_primitives(
             warnings=[f"Vector axis calibration failed: {exc}"],
         )
 
+    # C4 guardrail: reject RANSAC fallback or wrong-sign slopes instead of accepting them at 0.999 confidence!
+    has_ransac_fb = any("RANSAC fallback" in w for w in calib.warnings)
+    if calib.is_fallback or has_ransac_fb or calib.x_slope <= 0.0 or calib.y_slope >= 0.0:
+        return VectorKMExtraction(
+            is_vector_km=False,
+            confidence=0.0,
+            calibration=calib,
+            plot_panel=panel,
+            warnings=[
+                "Vector axis calibration hit fallback or invalid slope sign; route to raster ML pipeline."
+            ]
+            + list(calib.warnings),
+        )
+
+    # Check Y-axis title spans (left of y-spine or above panel) for Nelson-Aalen cumhaz or per-N rate scales (C4)
+    y_title_spans = [
+        sp.text
+        for sp in text_spans
+        if (sp.cx <= vs.mid_x + 4.0 and (panel.y1 - 24.0) <= sp.cy <= (panel.y2 + 12.0))
+        or (sp.cy <= panel.y1 + 6.0 and sp.cx <= panel.x1 + 0.65 * panel.width)
+    ]
+    joined_y_title = " ".join(y_title_spans)
+    y_vals_in = [
+        float(o.parsed_value)
+        for o, ok in zip(y_obs, calib.y_inlier_mask)
+        if ok and o.parsed_value is not None
+    ]
+    max_y_in = max(y_vals_in) if y_vals_in else 1.0
+    if detect_cumhaz_from_title(joined_y_title):
+        calib.is_cumhaz = True
+        if calib.y_scale == "percent" and max_y_in <= 5.0:
+            calib.y_scale = "proportion"
+    elif calib.y_scale == "percent":
+        per_n = detect_y_scale_from_title(joined_y_title)
+        if per_n is not None:
+            calib.y_scale = per_n
+
     # Collect interior axis-aligned segments belonging to curves / censoring marks
     margin = 2.0
     pw, ph = panel.width, panel.height
@@ -497,7 +543,10 @@ def extract_km_from_primitives(
     # Infer curve direction from average initial vs final y (uses Stage 4 'cuminc' contract!)
     mean_start = float(np.mean([a.survivals[0] for a in arms]))
     mean_end = float(np.mean([a.survivals[-1] for a in arms]))
-    curve_type = "cuminc" if (mean_start < 0.25 and mean_end >= mean_start) else "survival"
+    if getattr(calib, "is_cumhaz", False):
+        curve_type = "cuminc"
+    else:
+        curve_type = "cuminc" if (mean_start < 0.25 and mean_end >= mean_start) else "survival"
 
     risk_times, risk_rows = _extract_risk_table(text_spans, calib, panel)
 
@@ -548,7 +597,15 @@ def _pdf_page_to_primitives(pdf_path: Path, page_index: int = 0) -> tuple[list[V
             rgb = tuple(float(c) for c in raw_col[:3]) if len(raw_col) >= 3 else (float(raw_col[0]),) * 3
             width = float(d.get("width") or 1.0)
             dashes_raw = str(d.get("dashes") or "").strip()
-            dashes = "solid" if (not dashes_raw or dashes_raw in ("[] 0", "[]")) else dashes_raw
+            # Normalize dash pattern by stripping trailing phase offset (e.g. "[4 2] 1.5" -> "[4 2]") so phase
+            # shifts never split a single dashed arm into multiple groups (C4).
+            if not dashes_raw or dashes_raw in ("[] 0", "[]"):
+                dashes = "solid"
+            elif "]" in dashes_raw:
+                pattern_part = dashes_raw[: dashes_raw.index("]") + 1].strip()
+                dashes = "solid" if pattern_part == "[]" else pattern_part
+            else:
+                dashes = dashes_raw
 
             for item in d.get("items", []):
                 op = item[0]
@@ -558,19 +615,19 @@ def _pdf_page_to_primitives(pdf_path: Path, page_index: int = 0) -> tuple[list[V
                 elif op == "re":
                     r = item[1]
                     rw, rh = abs(float(r.x1 - r.x0)), abs(float(r.y1 - r.y0))
-                    if color is not None and fill is None:
+                    if fill is not None and (rh <= 3.0 and rw > 3.0):
+                        # Thin filled (or filled-and-stroked) horizontal stroke
+                        ym = 0.5 * (r.y0 + r.y1)
+                        segments.append(VectorSegment(r.x0, ym, r.x1, ym, rgb, max(rh, width), dashes))
+                    elif fill is not None and (rw <= 3.0 and rh > 3.0):
+                        # Thin filled (or filled-and-stroked) vertical stroke
+                        xm = 0.5 * (r.x0 + r.x1)
+                        segments.append(VectorSegment(xm, r.y0, xm, r.y1, rgb, max(rw, width), dashes))
+                    elif color is not None:
                         segments.append(VectorSegment(r.x0, r.y0, r.x1, r.y0, rgb, width, dashes))
                         segments.append(VectorSegment(r.x0, r.y1, r.x1, r.y1, rgb, width, dashes))
                         segments.append(VectorSegment(r.x0, r.y0, r.x0, r.y1, rgb, width, dashes))
                         segments.append(VectorSegment(r.x1, r.y0, r.x1, r.y1, rgb, width, dashes))
-                    elif fill is not None and color is None:
-                        # Thin filled horizontal/vertical stroke (e.g. R/Cairo/Illustrator line exported as thin rect)
-                        if rh <= 3.0 and rw > 3.0:
-                            ym = 0.5 * (r.y0 + r.y1)
-                            segments.append(VectorSegment(r.x0, ym, r.x1, ym, rgb, rh, dashes))
-                        elif rw <= 3.0 and rh > 3.0:
-                            xm = 0.5 * (r.x0 + r.x1)
-                            segments.append(VectorSegment(xm, r.y0, xm, r.y1, rgb, rw, dashes))
 
         text_spans: list[TextSpan] = []
         td = page.get_text("dict")

@@ -233,6 +233,7 @@ class KMDigitizePipeline:
             x_inlier_mask=list(raw_calib.x_inlier_mask),
             y_inlier_mask=list(raw_calib.y_inlier_mask),
             warnings=list(raw_calib.warnings),
+            is_cumhaz=bool(getattr(raw_calib, "is_cumhaz", False)),
         )
         scaled_panel: Optional[BBox] = None
         if ext.plot_panel is not None:
@@ -335,11 +336,27 @@ class KMDigitizePipeline:
             vector_extraction=ext,
             warnings=list(ext.warnings),
         )
-        state.arm_matches = match_arms_to_risk_table(arms, rt_parsed, curve_type=ct, y_scale=calib.y_scale, start_time=start_t)
+        # C4 safety gate: default unbenchmarked vector_pdf fast path to needs_review until validated on real PDFs
+        state.flag_review("unverified_vector_pdf_path", latch=True)
+        state.warnings.append(
+            "Extracted via vector PDF fast-path — visually verify arm grouping and axes on QC overlay."
+        )
+        if rt_parsed is not None and len(rt_parsed.n_risk_matrix) != len(arms):
+            state.flag_review("vector_arm_count_mismatch", latch=True)
+            state.warnings.append(
+                f"Vector PDF extracted {len(arms)} arm(s) vs {len(rt_parsed.n_risk_matrix)} risk-table row(s) — verify arm grouping."
+            )
+        state.arm_matches = match_arms_to_risk_table(
+            arms,
+            rt_parsed,
+            curve_type=_effective_curve_type(state),
+            y_scale=calib.y_scale,
+            start_time=start_t,
+        )
         match_warns: list[str] = []
         for m in state.arm_matches:
             if m.needs_review:
-                state.needs_review = True
+                state.flag_review("arm_match_uncertain", latch=False)
                 match_warns.append(f"Arm {m.arm_id} <-> Risk row match uncertain ({m.match_reason}) — please confirm.")
         state._match_warnings = match_warns
         state.warnings.extend(match_warns)
@@ -462,12 +479,17 @@ class KMDigitizePipeline:
         pin_mode: Literal["viterbi_snap", "manual_patch"] = "viterbi_snap",
         drop_arm_ids: Optional[Sequence[int]] = None,
         ref_arm_id: Optional[int] = None,
+        confirm_review_reasons: Optional[Sequence[str]] = None,
         compare_guyot: bool = False,
         run_ensemble: bool = False,
         ensemble_samples: int = 25,
         landmark_times: Optional[list[float]] = None,
     ) -> DigitizationState:
         """Incrementally apply user edits and re-run ONLY affected downstream steps (<1s for math edits!)."""
+        if confirm_review_reasons:
+            for rsn in confirm_review_reasons:
+                state.clear_review_reason(rsn)
+            state.record_edit("confirmed_review_reasons")
         dropped_any = False
         if drop_arm_ids:
             drop_set = {int(aid) for aid in drop_arm_ids}
@@ -476,6 +498,8 @@ class KMDigitizePipeline:
             for aid in drop_set:
                 state.n_init_overrides.pop(aid, None)
             dropped_any = len(state.extracted_arms) != prev_n
+            if dropped_any:
+                state.record_edit("dropped_arms")
         recalibrated = False
         if x_ticks_obs is not None:
             state.x_ticks_obs = x_ticks_obs
@@ -484,11 +508,30 @@ class KMDigitizePipeline:
             state.y_ticks_obs = y_ticks_obs
             recalibrated = True
         if recalibrated:
-            prev_is_cumhaz = bool(getattr(state.calibration, "is_cumhaz", False)) if state.calibration is not None else False
+            state.record_edit("recalibrated_axes")
+            prev_cal = state.calibration
+            prev_is_cumhaz = bool(getattr(prev_cal, "is_cumhaz", False)) if prev_cal is not None else False
+            prev_y_scale = prev_cal.y_scale if prev_cal is not None else None
             state.calibration = calibrate_axes(state.x_ticks_obs, state.y_ticks_obs)
             state.calibration.is_cumhaz = prev_is_cumhaz
-            if state.calibration.x_residual_px <= 2.5 and state.calibration.y_residual_px <= 2.5:
+            # M4 fix: preserve title-derived rate scales (per_1000+, or cumhaz proportion) across tick edits
+            # unless the user explicitly annotated '%' on the new Y ticks.
+            new_has_pct = any(o.has_percent for o in state.y_ticks_obs)
+            if not new_has_pct:
+                if prev_y_scale in ("per_1000", "per_10000", "per_100000") and state.calibration.y_scale == "percent":
+                    state.calibration.y_scale = prev_y_scale
+                elif prev_is_cumhaz and prev_y_scale == "proportion" and state.calibration.y_scale == "percent":
+                    state.calibration.y_scale = "proportion"
+            if (
+                not state.calibration.is_fallback
+                and state.calibration.x_slope > 0.0
+                and state.calibration.y_slope < 0.0
+                and state.calibration.x_residual_px <= 2.5
+                and state.calibration.y_residual_px <= 2.5
+            ):
                 state.warnings = [w for w in state.warnings if "calibrat" not in w.lower()]
+                if new_has_pct:
+                    state.clear_review_reason("y_scale_ambiguous")
             # Re-project all existing pixel curves through the updated calibration cleanly
             for arm in state.extracted_arms:
                 if arm.steps_px:
@@ -508,6 +551,8 @@ class KMDigitizePipeline:
         curve_type_changed = curve_type is not None and curve_type != state.curve_type
         if curve_type is not None:
             state.curve_type = curve_type
+            state.clear_review_reason("curve_type_ambiguous")
+            state.record_edit("curve_type_override")
         if use_censoring_ticks is not None:
             state.use_censoring_ticks = bool(use_censoring_ticks)
         if curve_type_changed and state.calibration is not None:
@@ -543,11 +588,15 @@ class KMDigitizePipeline:
             state.start_time = float(start_time)
         if risk_table is not None:
             state.risk_table = risk_table
+            state.clear_review_reason("risk_table_sanitized")
+            state.clear_review_reason("risk_table_ocr_warning")
+            state.record_edit("edited_risk_table")
         if n_init_overrides is not None:
             state.n_init_overrides.update(n_init_overrides)
+            state.record_edit("n_init_override")
 
-        # Preserve existing arm -> risk-row assignments before modifying a curve in place
-        existing_row_map: dict[int, Optional[int]] = {m.arm_id: m.risk_row_idx for m in state.arm_matches}
+        # Preserve full prior ArmMatchInfo (including unconfirmed needs_review flags!) before modifying a curve in place
+        existing_matches_by_id: dict[int, ArmMatchInfo] = {m.arm_id: m for m in state.arm_matches}
 
         # Unified curve fixing / pin-guided snapping / direct segment patching / new-arm seeding
         eff_pins: list[tuple[float, float]] = (
@@ -675,10 +724,18 @@ class KMDigitizePipeline:
                         added_new_arm = True
 
         if arm_labels is not None:
+            state.record_edit("edited_arm_labels")
             for arm in state.extracted_arms:
                 if arm.arm_id in arm_labels:
                     arm.label = arm_labels[arm.arm_id]
                     arm.n_init_hint = extract_n_from_label(arm.label)
+
+        if fixed_existing_arm:
+            state.record_edit("fixed_arm_curve")
+        if added_new_arm:
+            state.record_edit("added_arm")
+        if arm_to_risk_row is not None:
+            state.record_edit("manual_arm_match")
 
         if (
             arm_to_risk_row is not None
@@ -690,18 +747,58 @@ class KMDigitizePipeline:
             or curve_type_changed
         ):
             y_scale = state.calibration.y_scale if state.calibration is not None else "proportion"
-            # When fixing an existing arm in place, preserve its prior risk-table row assignment unless explicitly remapped!
-            eff_manual_map = arm_to_risk_row
-            if eff_manual_map is None and fixed_existing_arm and risk_table is None and existing_row_map:
-                eff_manual_map = existing_row_map
-            state.arm_matches = match_arms_to_risk_table(
-                state.extracted_arms,
-                state.risk_table,
-                curve_type=state.curve_type,
-                y_scale=y_scale,
-                start_time=state.start_time,
-                manual_mapping=eff_manual_map,
-            )
+            # C3 fix: when fixing an existing curve in place without an explicit user arm_to_risk_row mapping,
+            # preserve each arm's prior ArmMatchInfo verbatim (keeping its original match_reason and needs_review
+            # flag intact — NEVER stamping 'user_override' / needs_review=False on unconfirmed rows!).
+            if (
+                arm_to_risk_row is None
+                and fixed_existing_arm
+                and risk_table is None
+                and not added_new_arm
+                and not dropped_any
+                and not curve_type_changed
+                and existing_matches_by_id
+            ):
+                preserved: list[ArmMatchInfo] = []
+                for arm in state.extracted_arms:
+                    prev_m = existing_matches_by_id.get(arm.arm_id)
+                    if prev_m is not None:
+                        disp_lbl = (
+                            arm.label
+                            if (arm_labels is not None and arm.arm_id in arm_labels)
+                            else prev_m.arm_label
+                        )
+                        preserved.append(
+                            ArmMatchInfo(
+                                arm_id=arm.arm_id,
+                                arm_label=disp_lbl,
+                                risk_row_idx=prev_m.risk_row_idx,
+                                risk_row_label=prev_m.risk_row_label,
+                                match_confidence=prev_m.match_confidence,
+                                match_reason=prev_m.match_reason,
+                                needs_review=prev_m.needs_review,
+                            )
+                        )
+                if len(preserved) == len(state.extracted_arms):
+                    state.arm_matches = preserved
+                else:
+                    state.arm_matches = match_arms_to_risk_table(
+                        state.extracted_arms,
+                        state.risk_table,
+                        curve_type=_effective_curve_type(state),
+                        y_scale=y_scale,
+                        start_time=state.start_time,
+                        manual_mapping=None,
+                    )
+            else:
+                state.arm_matches = match_arms_to_risk_table(
+                    state.extracted_arms,
+                    state.risk_table,
+                    curve_type=_effective_curve_type(state),
+                    y_scale=y_scale,
+                    start_time=state.start_time,
+                    manual_mapping=arm_to_risk_row,
+                )
             if state._match_warnings:
                 prior_mw = set(state._match_warnings)
                 state.warnings = [w for w in state.warnings if w not in prior_mw]

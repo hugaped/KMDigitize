@@ -31,6 +31,7 @@ class DecodedArmCurve:
     uncertainty_cols: list[int] = field(default_factory=list)
     dec_h: Optional[int] = None                   # Decoder vertical grid height (set by decode_monotonic_step_curve)
     censor_counts: list[int] = field(default_factory=list)  # Multiplicity >= 1 per snapped censoring peak
+    dp_energy_per_col: float = 0.0                # Mean Viterbi DP cost (NLL + jump penalty) per active column
 
 
 def _dominant_active_span(
@@ -240,6 +241,7 @@ def decode_monotonic_step_curve(
     # Backtrack optimal monotonic integer trajectory
     y_path = np.zeros(span_w, dtype=np.int32)
     y_path[-1] = int(np.argmin(dp_prev))
+    mean_dp_energy = float(dp_prev[y_path[-1]]) / float(max(span_w, 1))
     for offset in range(span_w - 1, 0, -1):
         y_path[offset - 1] = backptr[offset, y_path[offset]]
 
@@ -315,6 +317,7 @@ def decode_monotonic_step_curve(
         uncertainty_cols=uncertain_cols,
         dec_h=H,
         censor_counts=[],
+        dp_energy_per_col=mean_dp_energy,
     )
 
 
@@ -428,21 +431,26 @@ def refine_plateaus_fullres(
         x1 = min(orig_w - 1, int(round(x_end_dec * sx)))
         y_est = float(np.clip(float(y_dec) * sy, 0.0, float(orig_h - 1)))
 
-        # Skip refinement on short jumps or uncertain/occluded plateaus
-        is_uncertain = any(c in uncertain_set for c in range(int(x_start_dec), int(x_end_dec) + 1))
-        if (x1 - x0) >= min_plateau_width_px and not is_uncertain:
-            y_c = int(round(y_est))
-            lo = max(0, y_c - search_radius_px)
-            hi = min(orig_h, y_c + search_radius_px + 1)
-            strip = affinity[lo:hi, x0 : x1 + 1]
-            # Collapse horizontally with median to ignore isolated vertical censoring ticks / gridlines!
-            prof = np.median(strip, axis=1)
-            if float(np.max(prof)) > 0.25 and float(np.max(prof) - np.min(prof)) > 0.12:
-                weights = np.maximum(prof - float(np.min(prof)), 0.0)
-                w_sum = float(np.sum(weights))
-                if w_sum > 1e-6:
-                    ys = np.arange(lo, hi, dtype=np.float64)
-                    y_est = float(np.sum(ys * weights) / w_sum)
+        # M5 fix: when the terminal vertex is the flat right endpoint of the last plateau (no jump at x1),
+        # inherit the refined plateau height directly so we never create a spurious 1-px terminal drop!
+        if i == n_pts - 1 and n_pts >= 2 and refined and abs(y_dec - decoded.steps_px[i - 1][1]) <= 1e-6:
+            y_est = refined[-1][1]
+        else:
+            # Skip refinement on short jumps or uncertain/occluded plateaus
+            is_uncertain = any(c in uncertain_set for c in range(int(x_start_dec), int(x_end_dec) + 1))
+            if (x1 - x0) >= min_plateau_width_px and not is_uncertain:
+                y_c = int(round(y_est))
+                lo = max(0, y_c - search_radius_px)
+                hi = min(orig_h, y_c + search_radius_px + 1)
+                strip = affinity[lo:hi, x0 : x1 + 1]
+                # Collapse horizontally with median to ignore isolated vertical censoring ticks / gridlines!
+                prof = np.median(strip, axis=1)
+                if float(np.max(prof)) > 0.25 and float(np.max(prof) - np.min(prof)) > 0.12:
+                    weights = np.maximum(prof - float(np.min(prof)), 0.0)
+                    w_sum = float(np.sum(weights))
+                    if w_sum > 1e-6:
+                        ys = np.arange(lo, hi, dtype=np.float64)
+                        y_est = float(np.sum(ys * weights) / w_sum)
 
         # Preserve strict monotonicity after full-res snapping
         if refined:

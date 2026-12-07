@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Optional, Sequence
 
 import numpy as np
@@ -25,30 +26,77 @@ from kmdigitize.stages.state import (
 )
 
 
+_GENERIC_ARM_LABEL_RE = re.compile(r"^Arm \d+$")
+
+
 def refresh_needs_review(state: DigitizationState, skipped_ipd_arms: Sequence[str] = ()) -> None:
-    """Re-evaluate ``state.needs_review`` cleanly from current calibration, matches, curves, and IPD fit."""
-    cal_bad = state.calibration is None or (
-        state.calibration.x_residual_px > 3.0
-        or state.calibration.y_residual_px > 3.0
-        or any(
-            "Low x-axis RANSAC inlier" in w or "Low y-axis RANSAC inlier" in w
-            for w in state.calibration.warnings
-        )
-    )
-    uncertain_arms = any(
+    """Re-evaluate ``state.needs_review`` and ``state.review_reasons`` monotonically.
+
+    Combines persistent ``state.latched_review_reasons`` (which can ONLY be cleared by explicit
+    user confirmation or targeted edits) with live structural/statistical quality checks.
+    """
+    reasons: list[str] = []
+
+    def _add(reason: str) -> None:
+        if reason not in reasons:
+            reasons.append(reason)
+
+    # 1. Preserve all latched upstream reasons (never silently dropped by downstream recomputes!)
+    for lr in sorted(state.latched_review_reasons):
+        _add(lr)
+
+    # 2. Calibration checks (fallback, wrong slope sign, high residual, low RANSAC inliers)
+    if state.calibration is None:
+        _add("calibration_missing")
+    else:
+        cal = state.calibration
+        if cal.is_fallback:
+            _add("calibration_fallback")
+        if cal.x_slope <= 0.0 or cal.y_slope >= 0.0:
+            _add("calibration_bad_slope")
+        if cal.x_residual_px > 3.0 or cal.y_residual_px > 3.0:
+            _add("calibration_high_residual")
+        if any(
+            "Low x-axis RANSAC inlier" in w
+            or "Low y-axis RANSAC inlier" in w
+            or "RANSAC fallback" in w
+            for w in cal.warnings
+        ):
+            _add("calibration_low_inliers")
+
+    # 3. Stage 1 plot_panel fallback warning check (m1)
+    if any("did not detect plot_panel" in w for w in state.warnings):
+        _add("plot_panel_fallback")
+
+    # 4. Curve & arm-identity checks
+    if len(state.extracted_arms) == 0:
+        _add("no_arms_detected")
+    if any(
         a.uncertainty_fraction > 0.15 and a.prompt_source not in ("user_patch", "user_click")
         for a in state.extracted_arms
-    )
-    uncertain_matches = any(m.needs_review for m in state.arm_matches)
-    high_ipd_mae = any(r.km_mae > 0.03 for r in state.arm_results_constrained)
-    state.needs_review = bool(
-        cal_bad
-        or len(state.extracted_arms) == 0
-        or uncertain_arms
-        or uncertain_matches
-        or bool(skipped_ipd_arms)
-        or high_ipd_mae
-    )
+    ):
+        _add("high_curve_uncertainty")
+    if any(m.needs_review for m in state.arm_matches):
+        _add("arm_match_uncertain")
+    if len(state.extracted_arms) >= 2:
+        match_by_arm = {m.arm_id: m for m in state.arm_matches}
+        eff_labels = [
+            (match_by_arm[a.arm_id].arm_label if a.arm_id in match_by_arm else a.label) or ""
+            for a in state.extracted_arms
+        ]
+        if any(_GENERIC_ARM_LABEL_RE.match(lbl.strip()) for lbl in eff_labels):
+            _add("generic_arm_labels")
+
+    # 5. Stage 4 IPD & Cox checks
+    if skipped_ipd_arms:
+        _add("skipped_ipd_arms")
+    if any(r.km_mae > 0.03 for r in state.arm_results_constrained):
+        _add("high_ipd_km_mae")
+    if any(c.cox_separated or not c.cox_converged for c in state.pairwise_comparisons):
+        _add("cox_non_converged_or_separated")
+
+    state.review_reasons = reasons
+    state.needs_review = bool(reasons)
 
 
 def recompute_summaries_only(
@@ -265,7 +313,7 @@ def run_stage4(
                 if san_pre_warns:
                     eff_n_risk = san_pre
                     new_s4_warnings.extend(san_pre_warns)
-                    state.needs_review = True
+                    state.flag_review("risk_table_sanitized", latch=True)
             # Fallback 2-sided monotonicity sanitizer for any remaining extreme spikes (e.g. '89 -> 121010')
             prev_ok: Optional[int] = None
             for j_c, val_c in enumerate(eff_n_risk):
@@ -276,14 +324,21 @@ def run_stage4(
                     new_s4_warnings.append(
                         f"Arm '{lbl}': ignored non-monotonic risk-table spike ({prev_ok} -> {val_c} at t={eff_r_times[j_c]:g})."
                     )
+                    state.flag_review("risk_table_sanitized", latch=True)
                 else:
                     prev_ok = val_c
             # If col 0 itself is strictly smaller than col 1 (e.g. clipped leading digits on N0), drop col 0
             valid_idxs = [j_c for j_c, v_c in enumerate(eff_n_risk) if v_c is not None]
             if len(valid_idxs) >= 2 and eff_n_risk[valid_idxs[0]] is not None and eff_n_risk[valid_idxs[1]] is not None:
                 if int(eff_n_risk[valid_idxs[0]]) < int(eff_n_risk[valid_idxs[1]]):
+                    bad_n0 = int(eff_n_risk[valid_idxs[0]])
+                    next_n = int(eff_n_risk[valid_idxs[1]])
                     eff_n_risk[valid_idxs[0]] = None
                     valid_idxs = valid_idxs[1:]
+                    new_s4_warnings.append(
+                        f"Arm '{lbl}': dropped clipped starting N0={bad_n0} (< next count {next_n}) — confirm starting N."
+                    )
+                    state.flag_review("risk_table_sanitized", latch=True)
             if valid_idxs:
                 first_t = float(eff_r_times[valid_idxs[0]])
                 arm_t_span = max(float(np.max(arm.times)) - float(state.start_time), 1e-6)

@@ -52,18 +52,19 @@ class PairwiseComparisonStats:
 
 
 def _km_eval_at(times: np.ndarray, values: np.ndarray, t_query: float) -> float:
-    idx = int(np.searchsorted(times, t_query, side="right")) - 1
+    idx = int(np.searchsorted(times, float(t_query) + 1e-12, side="right")) - 1
     idx = max(0, min(idx, len(values) - 1))
     return float(values[idx])
 
 
 def _first_crossing(times: np.ndarray, values: np.ndarray, threshold: float = 0.5) -> Optional[float]:
-    idx = np.where(values <= threshold + 1e-12)[0]
+    finite = np.isfinite(values)
+    idx = np.where(finite & (values <= threshold + 1e-12))[0]
     if len(idx) == 0:
         return None
     i0 = int(idx[0])
     if abs(float(values[i0]) - threshold) <= 1e-12:
-        below = np.where(values < threshold - 1e-12)[0]
+        below = np.where(finite & (values < threshold - 1e-12))[0]
         if len(below) > 0:
             return float(0.5 * (times[i0] + times[int(below[0])]))
     return float(times[i0])
@@ -192,25 +193,22 @@ def logrank_test_two_arms(
     return chi2, pval
 
 
-def cox_ph_two_arms(
+def _cox_ph_two_arms_detailed(
     t_ref: np.ndarray,
     e_ref: np.ndarray,
     t_comp: np.ndarray,
     e_comp: np.ndarray,
     max_iter: int = 30,
     ties: Literal["efron", "breslow"] = "efron",
-) -> tuple[float, float, float, float]:
-    """Two-arm Cox PH Hazard Ratio (comp vs ref) in O(N log N) via Efron (default) or Breslow partial likelihood.
-
-    Returns (HR, ci_lower, ci_upper, wald_p_value).
-    """
+) -> tuple[float, float, float, float, bool]:
+    """Internal two-arm Cox PH solver returning ``(HR, ci_lower, ci_upper, wald_p_value, converged)``."""
     t0 = np.asarray(t_ref, dtype=np.float64)
     ev0_in = (np.asarray(e_ref, dtype=np.int32) == 1).astype(np.int64)
     t1 = np.asarray(t_comp, dtype=np.float64)
     ev1_in = (np.asarray(e_comp, dtype=np.int32) == 1).astype(np.int64)
 
     if len(t0) == 0 or len(t1) == 0:
-        return 1.0, float("nan"), float("nan"), 1.0
+        return 1.0, float("nan"), float("nan"), 1.0, False
 
     times = np.concatenate([t0, t1])
     events = np.concatenate([ev0_in, ev1_in])
@@ -223,7 +221,7 @@ def cox_ph_two_arms(
 
     event_times = np.unique(times[events == 1])
     if len(event_times) == 0:
-        return 1.0, float("nan"), float("nan"), 1.0
+        return 1.0, float("nan"), float("nan"), 1.0, False
 
     # Precompute per-event-time risk counts & event counts once in O(N log N)
     idx_l = np.searchsorted(times, event_times, side="left")
@@ -245,23 +243,18 @@ def cox_ph_two_arms(
     single_mask = d_tot <= 1.5 if ties == "efron" else np.ones(len(d_tot), dtype=bool)
     n0_s, n1_s, d_s = n0[single_mask], n1[single_mask], d_tot[single_mask]
 
-    beta = 0.0
-    info = 1.0
-    for _ in range(max_iter):
-        eb = float(np.exp(np.clip(beta, -30.0, 30.0)))
-
-        # Vectorized contribution for all non-tied (or Breslow) event times
+    def _score_and_info(b: float) -> tuple[float, float]:
+        eb = float(np.exp(np.clip(b, -30.0, 30.0)))
         if len(d_s) > 0:
             s0_s = np.maximum(n0_s + n1_s * eb, 1e-12)
             mx_s = (n1_s * eb) / s0_s
             vx_s = np.maximum(mx_s * (1.0 - mx_s), 0.0)
-            sum_mean = float(np.sum(d_s * mx_s))
-            sum_var = float(np.sum(d_s * vx_s))
+            s_mean = float(np.sum(d_s * mx_s))
+            s_var = float(np.sum(d_s * vx_s))
         else:
-            sum_mean = 0.0
-            sum_var = 0.0
+            s_mean = 0.0
+            s_var = 0.0
 
-        # Exact Efron adjustment for tied event times (d_t > 1)
         for j in tied_idx:
             dt = int(round(d_tot[j]))
             w = np.arange(dt, dtype=np.float64) / float(dt)
@@ -273,22 +266,46 @@ def cox_ph_two_arms(
             a1 = s1_j - w * d1_j
             mx_j = a1 / a0
             vx_j = np.maximum(mx_j * (1.0 - mx_j), 0.0)
-            sum_mean += float(np.sum(mx_j))
-            sum_var += float(np.sum(vx_j))
+            s_mean += float(np.sum(mx_j))
+            s_var += float(np.sum(vx_j))
+        return sum_ev1 - s_mean, max(s_var, 1e-12)
 
-        grad = sum_ev1 - sum_mean
-        info = max(sum_var, 1e-12)
+    beta = 0.0
+    converged = False
+    for _ in range(max_iter):
+        grad, info = _score_and_info(beta)
         step = float(np.clip(grad / info, -2.5, 2.5))
         beta = float(np.clip(beta + step, -10.0, 10.0))
         if abs(step) < 1e-8:
+            converged = True
             break
 
-    se = float(1.0 / np.sqrt(max(info, 1e-12)))
+    # m13 fix: evaluate Fisher information at the FINAL beta (not the pre-final Newton step!)
+    _, info_final = _score_and_info(beta)
+    se = float(1.0 / np.sqrt(max(info_final, 1e-12)))
     z = 1.959963984540054
     hr = float(np.exp(beta))
     ci_lo = float(np.exp(beta - z * se))
     ci_hi = float(np.exp(beta + z * se))
     wald_p = float(2.0 * sp_stats.norm.sf(abs(beta / se)))
+    return hr, ci_lo, ci_hi, wald_p, converged
+
+
+def cox_ph_two_arms(
+    t_ref: np.ndarray,
+    e_ref: np.ndarray,
+    t_comp: np.ndarray,
+    e_comp: np.ndarray,
+    max_iter: int = 30,
+    ties: Literal["efron", "breslow"] = "efron",
+) -> tuple[float, float, float, float]:
+    """Two-arm Cox PH Hazard Ratio (comp vs ref) in O(N log N) via Efron (default) or Breslow partial likelihood.
+
+    Returns (HR, ci_lower, ci_upper, wald_p_value).
+    """
+    hr, ci_lo, ci_hi, wald_p, _ = _cox_ph_two_arms_detailed(
+        t_ref, e_ref, t_comp, e_comp, max_iter=max_iter, ties=ties
+    )
     return hr, ci_lo, ci_hi, wald_p
 
 
@@ -337,7 +354,7 @@ def compute_study_summary(
             comp_lbl = str(comp_df["arm_label"].iloc[0])
             t_c = comp_df["time"].to_numpy(dtype=np.float64)
             e_c = comp_df["status"].to_numpy(dtype=np.int32)
-            hr, lo, hi, cox_p = cox_ph_two_arms(t_ref, e_ref, t_c, e_c)
+            hr, lo, hi, cox_p, nr_conv = _cox_ph_two_arms_detailed(t_ref, e_ref, t_c, e_c)
             chi2, lr_p = logrank_test_two_arms(t_ref, e_ref, t_c, e_c)
             log_hr = abs(float(np.log(hr))) if (np.isfinite(hr) and hr > 0) else 99.0
             separated = bool(log_hr >= 9.5 or not np.isfinite(hr) or int(np.sum(e_ref)) == 0 or int(np.sum(e_c)) == 0)
@@ -353,7 +370,7 @@ def compute_study_summary(
                     logrank_p_value=lr_p,
                     ref_arm_id=int(ref_arm_id),
                     comp_arm_id=int(aid),
-                    cox_converged=(not separated),
+                    cox_converged=(nr_conv and not separated),
                     cox_separated=separated,
                 )
             )

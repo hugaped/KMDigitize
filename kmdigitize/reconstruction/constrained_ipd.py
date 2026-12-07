@@ -52,6 +52,8 @@ class PairwiseEnsembleHR:
     hr_p50: float
     hr_p95: float
     log_hr_std: float
+    ref_arm_id: int = 0
+    comp_arm_id: int = 1
 
 
 def _hamilton_apportion(weights: np.ndarray, total: int) -> np.ndarray:
@@ -655,7 +657,9 @@ def _solve_tail_interval(
         if len(tail_ticks) > 0:
             c_anchor = min(max_c, len(tail_ticks))
         elif has_prior_intervals:
-            c_anchor = int(np.clip(round(avg_censor_rate * tail_span), 0, max_c))
+            # avg_censor_rate is a per-subject-time censoring hazard (M5 fix): scale to n_tail!
+            exp_tail_c = float(n_tail) * (1.0 - float(np.exp(-max(0.0, avg_censor_rate) * tail_span)))
+            c_anchor = int(np.clip(round(exp_tail_c), 0, max_c))
         else:
             c_anchor = 0
 
@@ -711,14 +715,15 @@ def _solve_tail_interval(
                 best_c,
             )
 
-    # General tail (no total_events): prefer detected tail ticks, else Guyot average censoring rate
+    # General tail (no total_events): prefer detected tail ticks, else risk-set-scaled prior censoring hazard (M5)
     if len(tail_ticks) > 0:
         c_anchor = min(n_tail, len(tail_ticks))
         # Guard against false-positive tail ticks starving survival drops by checking c <= c_anchor
-        rad = min(c_anchor, 12)
+        rad = min(c_anchor, max(12, min(40, int(round(0.25 * c_anchor)))))
         cand_cs = list(range(max(0, c_anchor - rad), c_anchor + 1))
     elif has_prior_intervals and tail_span > 1e-9:
-        c_anchor = int(np.clip(round(avg_censor_rate * tail_span), 0, n_tail))
+        exp_tail_c = float(n_tail) * (1.0 - float(np.exp(-max(0.0, avg_censor_rate) * tail_span)))
+        c_anchor = int(np.clip(round(exp_tail_c), 0, n_tail))
         cand_cs = [c_anchor]
     else:
         c_anchor = 0
@@ -987,8 +992,18 @@ def reconstruct_ipd_constrained(
         tail_ticks = cens_ticks[t_tick_mask]
         tail_scores = cens_scores_sorted[t_tick_mask] if cens_scores_sorted is not None else None
 
-        prev_span = max(rt_arr[-1] - rt_arr[0], 1e-6) if n_int > 1 else 1.0
-        avg_rate = float(cens_before_tail) / prev_span if n_int > 1 else 0.0
+        # M5 fix: compute per-subject-time censoring hazard (cens_before_tail / prior_person_time)
+        # so tail censoring scales proportionally with the shrinking risk set n_tail / n_bar!
+        if n_int > 1:
+            prior_person_time = float(
+                sum(
+                    0.5 * (float(nr_mon[k_i]) + float(nr_mon[k_i + 1])) * max(float(rt_arr[k_i + 1] - rt_arr[k_i]), 0.0)
+                    for k_i in range(n_int - 1)
+                )
+            )
+            avg_rate = float(cens_before_tail) / max(prior_person_time, 1e-6)
+        else:
+            avg_rate = 0.0
         rem_tot_ev = max(0, int(total_events) - events_so_far) if total_events is not None else None
 
         ev_tail, c_tail = _solve_tail_interval(
@@ -1226,6 +1241,8 @@ def compute_ensemble_pairwise_hr(
             hr_p50=float("nan"),
             hr_p95=float("nan"),
             log_hr_std=float("nan"),
+            ref_arm_id=int(ref_ensemble.point_estimate.arm_id),
+            comp_arm_id=int(comp_ensemble.point_estimate.arm_id),
         )
 
     arr = np.asarray(log_hrs, dtype=np.float64)
@@ -1236,4 +1253,6 @@ def compute_ensemble_pairwise_hr(
         hr_p50=float(np.exp(np.percentile(arr, 50))),
         hr_p95=float(np.exp(np.percentile(arr, 95))),
         log_hr_std=float(np.std(arr)),
+        ref_arm_id=int(ref_ensemble.point_estimate.arm_id),
+        comp_arm_id=int(comp_ensemble.point_estimate.arm_id),
     )

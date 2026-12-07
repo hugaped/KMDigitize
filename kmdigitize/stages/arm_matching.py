@@ -25,9 +25,13 @@ from kmdigitize.stages.state import (
 )
 
 
+# Reject statistical callouts, axis captions, and standalone time-unit headers while
+# permitting clinical arm regimens that include treatment durations (e.g. 'Chemo (6 months)', M7 fix).
 _NON_ARM_FLOATING_RE = re.compile(
     r"(\bhr\b|hazard\s+ratio|log[\s-]?rank|\bp\s*[=<>≤≥]|95%\s*ci|\bci\b\s*[,:=]|"
-    r"\bmedian\b|\bmonths?\b|\byears?\b|\bdays?\b|\bweeks?\b|follow[\s-]?up|"
+    r"\bmedian\b|follow[\s-]?up|"
+    r"^\s*(?:time\s*(?:\([^)]*\))?|(?:time\s+(?:in|to|from|since)\b.*)|"
+    r"(?:months?|years?|days?|weeks?)(?:\s+(?:from|since|after)\b.*)?)\s*$|"
     r"no\.?\s*at\s*risk|number\s+at\s+risk|overall\s+survival|progression[\s-]?free|"
     r"event[\s-]?free|cumulative\s+incidence|probability|proportion|percent|\bcensor(?:ed|ing)?\b)",
     re.IGNORECASE,
@@ -331,6 +335,100 @@ def _sample_risk_table_row_colors(
     return row_cols
 
 
+def _line_style_from_1d_ink(ink_1d: np.ndarray) -> Optional[tuple[float, float]]:
+    """Compute ``(duty_cycle, transitions_per_100px)`` from a 1D boolean ink strip along a stroke."""
+    n = int(len(ink_1d))
+    if n < 10:
+        return None
+    arr = np.asarray(ink_1d, dtype=bool)
+    duty = float(np.mean(arr))
+    # Count ink <-> background transitions (0 for solid lines; high for dashed/dotted lines)
+    n_trans = int(np.sum(arr[1:] != arr[:-1]))
+    trans_per_100 = 100.0 * float(n_trans) / float(max(1, n - 1))
+    return duty, trans_per_100
+
+
+def _extract_swatch_line_style(image: Image.Image, sb: BBox) -> Optional[tuple[float, float]]:
+    """Estimate monochrome line-style ``(duty_cycle, transitions_per_100px)`` from a legend swatch box."""
+    w_img, h_img = image.size
+    sx1 = max(0, int(np.floor(sb.x1)))
+    sy1 = max(0, int(np.floor(sb.y1)))
+    sx2 = min(w_img, max(sx1 + 2, int(np.ceil(sb.x2))))
+    sy2 = min(h_img, max(sy1 + 2, int(np.ceil(sb.y2))))
+    if (sx2 - sx1) < 10 or (sy2 - sy1) < 2:
+        return None
+    crop = np.asarray(image.crop((sx1, sy1, sx2, sy2)).convert("RGB"), dtype=np.float32)
+    # Estimate local paper background from border rows/brightest quartile so solid swatches spanning full box work cleanly
+    flat = crop.reshape(-1, 3)
+    lum = 0.299 * flat[:, 0] + 0.587 * flat[:, 1] + 0.114 * flat[:, 2]
+    top_q = flat[lum >= np.percentile(lum, 75)]
+    bg = np.median(top_q, axis=0) if len(top_q) >= 4 else np.array([255.0, 255.0, 255.0], dtype=np.float32)
+    dist = np.linalg.norm(crop - bg[None, None, :], axis=2)
+    ink = dist > 42.0
+    if not np.any(ink):
+        return None
+    # Select the stroke's vertical band (rows around peak horizontal ink support)
+    row_cnt = ink.sum(axis=1)
+    y_best = int(np.argmax(row_cnt))
+    y_lo = max(0, y_best - 1)
+    y_hi = min(ink.shape[0], y_best + 2)
+    ink_1d = ink[y_lo:y_hi, :].any(axis=0)
+    # Trim empty left/right box margins so swatch padding doesn't bias solid-line duty cycle below 1.0!
+    on_idx = np.where(ink_1d)[0]
+    if len(on_idx) < 4:
+        return None
+    x_a, x_b = int(on_idx[0]), int(on_idx[-1])
+    if (x_b - x_a + 1) < 10:
+        return None
+    return _line_style_from_1d_ink(ink_1d[x_a : x_b + 1])
+
+
+def _extract_arm_line_style(
+    image: Image.Image,
+    steps_px: Sequence[tuple[float, float]],
+) -> Optional[tuple[float, float]]:
+    """Estimate monochrome line-style ``(duty_cycle, transitions_per_100px)`` along horizontal arm plateaus."""
+    if len(steps_px) < 2:
+        return None
+    arr_rgb = np.asarray(image.convert("RGB"), dtype=np.float32)
+    h_img, w_img = arr_rgb.shape[:2]
+    # Global paper background estimate from brightest pixels
+    sample = arr_rgb[:: max(1, h_img // 64), :: max(1, w_img // 64)].reshape(-1, 3)
+    lum_s = 0.299 * sample[:, 0] + 0.587 * sample[:, 1] + 0.114 * sample[:, 2]
+    bg = np.median(sample[lum_s >= np.percentile(lum_s, 75)], axis=0)
+
+    total_len = 0.0
+    w_duty = 0.0
+    w_trans = 0.0
+    for k in range(len(steps_px) - 1):
+        x0, y0 = float(steps_px[k][0]), float(steps_px[k][1])
+        x1, _y1 = float(steps_px[k + 1][0]), float(steps_px[k + 1][1])
+        # Horizontal segment of right-continuous step curve sits at height y0 across [x0, x1]
+        ix0 = max(0, int(round(x0)) + 2)
+        ix1 = min(w_img - 1, int(round(x1)) - 2)
+        if ix1 - ix0 < 12:
+            continue
+        iy = int(np.clip(round(y0), 0, h_img - 1))
+        y_lo = max(0, iy - 2)
+        y_hi = min(h_img, iy + 3)
+        strip = arr_rgb[y_lo:y_hi, ix0 : ix1 + 1]
+        ink_1d = (np.linalg.norm(strip - bg[None, None, :], axis=2) > 42.0).any(axis=0)
+        desc = _line_style_from_1d_ink(ink_1d)
+        if desc is not None:
+            seg_len = float(ix1 - ix0 + 1)
+            w_duty += desc[0] * seg_len
+            w_trans += desc[1] * seg_len
+            total_len += seg_len
+    if total_len < 16.0:
+        return None
+    return w_duty / total_len, w_trans / total_len
+
+
+def _line_style_distance(s1: tuple[float, float], s2: tuple[float, float]) -> float:
+    """Distance between two ``(duty_cycle, transitions_per_100px)`` monochrome line-style descriptors."""
+    return 2.0 * abs(float(s1[0]) - float(s2[0])) + 0.06 * abs(float(s1[1]) - float(s2[1]))
+
+
 def _match_traced_arms_to_legend(
     arms: list[ExtractedArm],
     image: Image.Image,
@@ -428,6 +526,8 @@ def _match_traced_arms_to_legend(
     max_lab_dist = 36.0 if max_color_dist >= 75.0 else float(max_color_dist * 0.45)
     min_lab_margin = 7.0 if min_color_margin >= 15.0 else float(min_color_margin * 0.4)
     r_ind, c_ind = linear_sum_assignment(dist)
+    matched_arms: set[int] = set()
+    matched_swatches: set[int] = set()
     for ri, ci in zip(r_ind.tolist(), c_ind.tolist()):
         d_best = float(dist[ri, ci])
         alts = [float(dist[ri, k]) for k in range(n_s) if k != ci]
@@ -438,6 +538,52 @@ def _match_traced_arms_to_legend(
                 arms[ri].label = lbl
                 arms[ri].n_init_hint = extract_n_from_label(lbl)
             arms[ri].swatch_box = swatches[ci]
+            matched_arms.add(ri)
+            matched_swatches.add(ci)
+
+    # M7 fix: Monochrome line-style (solid vs dashed/dotted duty-cycle & transition-rate) matching
+    # for color-indistinguishable unmatched arms & swatches (e.g. B&W osteoporosis/vintage figures).
+    unmatched_a = [i for i in range(n_a) if i not in matched_arms]
+    unmatched_s = [j for j in range(n_s) if j not in matched_swatches]
+    if len(unmatched_a) >= 2 and len(unmatched_s) >= 2:
+        max_sw_de = max(
+            (_delta_e_lab(sw_colors[unmatched_s[p]], sw_colors[unmatched_s[q]])
+             for p in range(len(unmatched_s)) for q in range(p + 1, len(unmatched_s))),
+            default=0.0,
+        )
+        max_arm_de = max(
+            (_delta_e_lab(arms[unmatched_a[p]].color_rgb, arms[unmatched_a[q]].color_rgb)
+             for p in range(len(unmatched_a)) for q in range(p + 1, len(unmatched_a))),
+            default=0.0,
+        )
+        if max_sw_de < 14.0 or max_arm_de < 14.0:
+            arm_styles = [_extract_arm_line_style(image, arms[i].steps_px) for i in unmatched_a]
+            sw_styles = [_extract_swatch_line_style(image, swatches[j]) for j in unmatched_s]
+            if all(s is not None for s in arm_styles) and all(s is not None for s in sw_styles):
+                s_dist = np.zeros((len(unmatched_a), len(unmatched_s)), dtype=np.float64)
+                for ii, a_st in enumerate(arm_styles):
+                    for jj, sw_st in enumerate(sw_styles):
+                        s_dist[ii, jj] = _line_style_distance(a_st, sw_st)  # type: ignore[arg-type]
+                sr_ind, sc_ind = linear_sum_assignment(s_dist)
+                opt_sum = float(sum(s_dist[r, c] for r, c in zip(sr_ind.tolist(), sc_ind.tolist())))
+                for r_loc, c_loc in zip(sr_ind.tolist(), sc_ind.tolist()):
+                    d_best = float(s_dist[r_loc, c_loc])
+                    alts = [float(s_dist[r_loc, k]) for k in range(len(unmatched_s)) if k != c_loc]
+                    loc_margin = (min(alts) - d_best) if alts else 999.0
+                    # Global swap margin catches 2-arm solid-vs-dashed separation even when one arm is slightly noisy
+                    alt_mat = s_dist.copy()
+                    alt_mat[r_loc, c_loc] = 1e6
+                    ar2, ac2 = linear_sum_assignment(alt_mat)
+                    alt_sum = float(sum(alt_mat[r, c] for r, c in zip(ar2.tolist(), ac2.tolist())))
+                    eff_margin = max(loc_margin, (alt_sum - opt_sum) if alt_sum < 5e5 else loc_margin)
+                    if d_best <= 0.50 and eff_margin >= 0.22:
+                        ri = unmatched_a[r_loc]
+                        ci = unmatched_s[c_loc]
+                        lbl = sw_labels[ci]
+                        if lbl and not re.fullmatch(r"Arm \d+", lbl):
+                            arms[ri].label = lbl
+                            arms[ri].n_init_hint = extract_n_from_label(lbl)
+                        arms[ri].swatch_box = swatches[ci]
 
 
 def _extract_legend_labels_for_swatches(
@@ -469,10 +615,26 @@ def _extract_legend_labels_for_swatches(
     return labels
 
 
+def _normalize_label_for_similarity(s: str) -> str:
+    """Normalize an arm/row label while preserving clinical inequality & +/- biomarker polarity (M7 fix).
+
+    Prevents biomarker strata such as 'Cemiplimab, PD-L1 ≥1%' vs 'Cemiplimab, PD-L1 <1%' or
+    'HER2+' vs 'HER2-' from collapsing to identical strings!
+    """
+    txt = (s or "").lower()
+    txt = txt.replace("≥", " gte ").replace(">=", " gte ")
+    txt = txt.replace("≤", " lte ").replace("<=", " lte ")
+    txt = txt.replace(">", " gt ").replace("<", " lt ")
+    # Convert trailing biomarker polarity signs attached to tokens ('her2+', 'pd-l1-') without touching 'A + B'
+    txt = re.sub(r"(?<=[a-z0-9])\+(?=$|[\s,;)])", " pos ", txt)
+    txt = re.sub(r"(?<=[a-z0-9])-(?=$|[\s,;)])", " neg ", txt)
+    return re.sub(r"[^a-z0-9]+", " ", txt).strip()
+
+
 def _text_similarity(a: str, b: str) -> float:
     """Normalized fuzzy similarity between an arm legend label and a risk-table row label."""
-    ca = re.sub(r"[^a-z0-9]+", " ", (a or "").lower()).strip()
-    cb = re.sub(r"[^a-z0-9]+", " ", (b or "").lower()).strip()
+    ca = _normalize_label_for_similarity(a)
+    cb = _normalize_label_for_similarity(b)
     if not ca or not cb:
         return 0.0
     # Ignore generic placeholder labels ("Arm 1", "Arm 2")
@@ -485,7 +647,20 @@ def _text_similarity(a: str, b: str) -> float:
     # Only grant substring bonus when strings have comparable lengths (prevents 'Chemotherapy' scoring 0.85 vs 'Nivolumab + chemotherapy'!)
     len_ratio = min(len(ca), len(cb)) / max(1, max(len(ca), len(cb)))
     substr_bonus = 0.85 if ((ca in cb or cb in ca) and min(len(ca), len(cb)) >= 3 and len_ratio >= 0.65) else 0.0
-    return max(seq_sim, jaccard, substr_bonus)
+    base_sim = max(seq_sim, jaccard, substr_bonus)
+
+    # Penalize direct polarity contradictions (e.g. 'PD-L1 ≥1%' vs 'PD-L1 <1%', 'HER2+' vs 'HER2-')
+    hi_toks = {"gt", "gte"}
+    lo_toks = {"lt", "lte"}
+    opp_ineq = (bool(toks_a & hi_toks) and bool(toks_b & lo_toks) and not (toks_a & lo_toks) and not (toks_b & hi_toks)) or (
+        bool(toks_a & lo_toks) and bool(toks_b & hi_toks) and not (toks_a & hi_toks) and not (toks_b & lo_toks)
+    )
+    opp_pol = ("pos" in toks_a and "neg" in toks_b and "neg" not in toks_a and "pos" not in toks_b) or (
+        "neg" in toks_a and "pos" in toks_b and "pos" not in toks_a and "neg" not in toks_b
+    )
+    if opp_ineq or opp_pol:
+        return base_sim * 0.55
+    return base_sim
 
 
 def _survival_vs_risk_consistency(
@@ -618,6 +793,7 @@ def match_arms_to_risk_table(
     stat_mat = np.zeros((n_arms, n_rows), dtype=np.float64)
     color_mat = np.zeros((n_arms, n_rows), dtype=np.float64)
     color_de_mat = np.full((n_arms, n_rows), 999.0, dtype=np.float64)
+    n_mat = np.zeros((n_arms, n_rows), dtype=np.float64)
     rt_cols = risk_table.row_colors_rgb if (risk_table.row_colors_rgb and len(risk_table.row_colors_rgb) == n_rows) else None
     has_color_cue = False
     if rt_cols is not None and sum(c is not None for c in rt_cols) >= 2:
@@ -629,6 +805,18 @@ def match_arms_to_risk_table(
         )
         if arm_spread >= 16.0:
             has_color_cue = True
+
+    # M7 fix: activate n_init_hint <-> risk-table N0 cue when legend supplied (n=...) hints and rows have distinct N0
+    rt_n0s: list[Optional[int]] = [
+        (int(row[0]) if (row and row[0] is not None and int(row[0]) > 0) else None)
+        for row in risk_table.n_risk_matrix
+    ]
+    valid_rt_n0s = [v for v in rt_n0s if v is not None]
+    has_n_cue = (
+        any(a.n_init_hint is not None and a.n_init_hint >= 2 for a in arms)
+        and len(valid_rt_n0s) >= 2
+        and (max(valid_rt_n0s) - min(valid_rt_n0s)) >= max(2, int(round(0.02 * max(valid_rt_n0s))))
+    )
 
     for i, arm in enumerate(arms):
         for j in range(n_rows):
@@ -646,16 +834,20 @@ def match_arms_to_risk_table(
                 de = _delta_e_lab(arm.color_rgb, rt_cols[j])  # type: ignore[arg-type]
                 color_de_mat[i, j] = de
                 color_mat[i, j] = float(np.exp(-de / 28.0))
+            if has_n_cue and arm.n_init_hint is not None and rt_n0s[j] is not None:
+                rel_diff = abs(float(arm.n_init_hint) - float(rt_n0s[j])) / max(0.05 * float(rt_n0s[j]), 2.0)
+                n_mat[i, j] = float(np.exp(-rel_diff))
 
-    # Combined score: strong weight on text + perceptual CIE Lab RT-row color when available + drop consistency
+    # Combined score: strong weight on text + perceptual CIE Lab RT-row color + legend N0 hint + drop consistency
     if has_color_cue:
         has_strong_text = float(np.max(text_mat)) >= 0.55
         if has_strong_text:
-            score_mat = 0.45 * text_mat + 0.40 * color_mat + 0.15 * stat_mat
+            base_mat = 0.45 * text_mat + 0.40 * color_mat + 0.15 * stat_mat
         else:
-            score_mat = 0.70 * color_mat + 0.30 * stat_mat
+            base_mat = 0.70 * color_mat + 0.30 * stat_mat
     else:
-        score_mat = 0.65 * text_mat + 0.35 * stat_mat
+        base_mat = 0.65 * text_mat + 0.35 * stat_mat
+    score_mat = (0.80 * base_mat + 0.20 * n_mat) if has_n_cue else base_mat
     row_ind, col_ind = linear_sum_assignment(-score_mat)
     assigned = {int(r): int(c) for r, c in zip(row_ind.tolist(), col_ind.tolist())}
 
@@ -680,19 +872,51 @@ def match_arms_to_risk_table(
         s_sim = float(stat_mat[i, j])
         c_sim = float(color_mat[i, j])
         c_de = float(color_de_mat[i, j])
-        # Margin against second-best alternative row for this arm
+        # Margins against second-best alternative row for this arm
         alt_scores = [float(score_mat[i, k]) for k in range(n_rows) if k != j]
         margin = float(score_mat[i, j] - max(alt_scores)) if alt_scores else 1.0
+        alt_ts = [float(text_mat[i, k]) for k in range(n_rows) if k != j]
+        t_margin = float(t_sim - max(alt_ts)) if alt_ts else 1.0
         alt_des = [float(color_de_mat[i, k]) for k in range(n_rows) if k != j]
         de_margin = (min(alt_des) - c_de) if alt_des else 999.0
 
+        # Check unique exact/near-exact N0 match from legend '(n=...)' hint (M7)
+        n_exact_unique = False
+        if has_n_cue and arm.n_init_hint is not None and rt_n0s[j] is not None:
+            err_best = abs(int(arm.n_init_hint) - int(rt_n0s[j]))
+            tol_best = max(1, int(round(0.01 * int(rt_n0s[j]))))
+            alt_n_errs = [
+                abs(int(arm.n_init_hint) - int(rt_n0s[k]))
+                for k in range(n_rows)
+                if k != j and rt_n0s[k] is not None
+            ]
+            min_alt_n_err = min(alt_n_errs) if alt_n_errs else 999999
+            n_exact_unique = bool(
+                err_best <= tol_best and min_alt_n_err >= max(3, int(round(0.05 * int(rt_n0s[j])))) and s_sim >= 0.50
+            )
+
         if t_sim >= 0.65:
-            conf = float(np.clip(0.75 + 0.25 * t_sim, 0.0, 1.0))
-            reason = f"text_match ({t_sim:.2f})"
-            review = False
+            # C3/M7 runner-up margin test: prevent near-tied labels ('Dose 10mg' vs 'Dose 20mg') from auto-accepting!
+            clear_t_margin = (t_margin >= 0.08) or (n_rows == 1) or (t_sim >= 0.98 and t_margin > 0.0)
+            if clear_t_margin:
+                conf = float(np.clip(0.75 + 0.25 * t_sim, 0.0, 1.0))
+                reason = f"text_match ({t_sim:.2f}, margin={t_margin:.2f})"
+                review = False
+            elif n_exact_unique:
+                conf = float(np.clip(0.80 + 0.15 * t_sim, 0.0, 0.96))
+                reason = f"text_and_n_init_match ({t_sim:.2f}, N={arm.n_init_hint})"
+                review = False
+            else:
+                conf = float(np.clip(0.55 + 0.20 * t_sim, 0.0, 0.78))
+                reason = f"ambiguous_text_match ({t_sim:.2f}, margin={t_margin:.2f})"
+                review = True
         elif has_color_cue and c_de <= 26.0 and de_margin >= 8.0:
             conf = float(np.clip(0.72 + 0.25 * c_sim, 0.0, 0.97))
             reason = f"color_match (dE={c_de:.1f}, margin={de_margin:.1f})"
+            review = False
+        elif n_exact_unique:
+            conf = 0.88
+            reason = f"n_init_match (N={arm.n_init_hint})"
             review = False
         elif n_arms == 1 and n_rows == 1:
             conf = 0.95

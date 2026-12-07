@@ -519,7 +519,9 @@ def decode_stage3_output(
                 cut_row = max(1, int(round(y_axis_cut)))
                 post_p = out["col_y_prob"][: max(1, cut_row - 4), min(dec_w_g - 1, plunge_col + 4) : x_end_g + 1]
                 above_mass = float(np.mean(np.max(post_p, axis=0))) if post_p.size > 0 else 0.0
-                if axis_ride_frac >= 0.08 or above_mass >= 0.08:
+                # M5 fix: require actual curve probability mass above the axis before masking the axis band
+                # (prevents renormalizing background noise into a phantom plateau after a genuine drop to S=0!).
+                if above_mass >= 0.08 and (axis_ride_frac >= 0.04 or above_mass >= 0.15):
                     p_guard = np.array(out["col_y_prob"], dtype=np.float64, copy=True)
                     c_start_g = max(0, plunge_col - 4)
                     p_guard[cut_row:, c_start_g:] = 1e-9
@@ -538,8 +540,10 @@ def decode_stage3_output(
                         dec = dec_guard
             # Case 2: If a survival curve still ends with a giant (>=35%) single-step plunge onto the X-axis band
             # followed only by a flat ride along the X-axis spine (real curve ended, exist_prob tracked axis spine),
-            # truncate cleanly right before the spurious axis plunge!
+            # truncate cleanly right before the spurious axis plunge — UNLESS drop_prob confirms a genuine
+            # terminal event drop to S=0!
             y_axis_band2 = min(float(dec_h_g - 1), y_zero_dec) - 10.0
+            drop_arr_g = np.asarray(out.get("drop_prob", np.zeros(dec_w_g, dtype=np.float32)), dtype=np.float64)
             for k_st in range(len(dec.steps_px) - 1):
                 _xp, yp_st = dec.steps_px[k_st]
                 xc_st, yc_st = dec.steps_px[k_st + 1]
@@ -547,12 +551,19 @@ def decode_stage3_output(
                     p_col2 = int(round(xc_st))
                     active_xs2 = np.where(dec.active_cols)[0]
                     x_end2 = int(active_xs2[-1]) if active_xs2.size else p_col2
-                    if p_col2 > int(active_xs2[0]) + 5 and (x_end2 - p_col2) >= max(4, int(round(0.03 * dec_w_g))):
+                    ride_len2 = x_end2 - p_col2
+                    if p_col2 > int(active_xs2[0]) + 5 and ride_len2 >= max(4, int(round(0.03 * dec_w_g))):
                         post_ys2 = dec.y_per_col[p_col2 : x_end2 + 1]
                         cut_row2 = max(1, int(round(y_axis_band2)))
                         post_p2 = out["col_y_prob"][: max(1, cut_row2 - 4), min(dec_w_g - 1, p_col2 + 4) : x_end2 + 1]
                         above_m2 = float(np.mean(np.max(post_p2, axis=0))) if post_p2.size > 0 else 0.0
-                        if float(np.ptp(post_ys2)) <= 4.0 and above_m2 < 0.08:
+                        d_lo = max(0, p_col2 - 2)
+                        d_hi = min(len(drop_arr_g), p_col2 + 3)
+                        drop_ev2 = float(np.max(drop_arr_g[d_lo:d_hi])) if d_hi > d_lo else 0.0
+                        # Preserve genuine terminal drop to S=0 when drop_prob strongly confirms a step event
+                        # right at p_col2 and it doesn't ride endlessly along the X-axis spine
+                        is_genuine_drop = drop_ev2 >= 0.50 and (float(ride_len2) / float(dec_w_g)) < 0.12
+                        if float(np.ptp(post_ys2)) <= 4.0 and above_m2 < 0.08 and not is_genuine_drop:
                             kept_steps = [pt for pt in dec.steps_px if pt[0] < float(p_col2) - 1e-6]
                             if kept_steps:
                                 end_x = max(kept_steps[-1][0], float(p_col2 - 1))
@@ -640,6 +651,100 @@ def decode_stage3_output(
         decoded=dec,
         stage3_raw=_compact_stage3_raw(out),
     )
+
+
+def choose_curve_direction_by_viterbi(
+    raw_outputs: Sequence[tuple[dict[str, np.ndarray], str, tuple[int, int, int], str, Optional[BBox], Optional[tuple[float, float]]]],
+    calib: AxisCalibration,
+    panel_rgb: np.ndarray,
+    crop_x0: int,
+    crop_y0: int,
+    energy_margin_thresh: float = 0.08,
+) -> tuple[Literal["survival", "cuminc"], float, bool]:
+    """Infer ``survival`` vs ``cuminc`` via dual-direction Viterbi DP energies (M3 fix).
+
+    Decodes every substantive (non-dead, non-floating) candidate trace under BOTH monotone
+    directions and compares mean per-column DP energies (negative log-likelihood + step
+    penalties). When the curves have non-trivial slope, the true direction wins by a large
+    margin regardless of Y-axis zoom or calibration fallback; when curves are nearly flat
+    (small energy margin), falls back to calibrated start/end vertical priors and reports
+    ``is_ambiguous=True`` if vertical placement is also inconclusive.
+
+    Returns ``(curve_type, energy_margin, is_ambiguous)``.
+    """
+    if getattr(calib, "is_cumhaz", False):
+        return "cuminc", 10.0, False
+    if not raw_outputs:
+        return "survival", 0.0, False
+
+    orig_h = max(1, panel_rgb.shape[0])
+    scale_div = y_scale_divisor(calib.y_scale)
+    surv_energies: list[float] = []
+    ci_energies: list[float] = []
+    start_vals: list[float] = []
+    end_vals: list[float] = []
+
+    for out, _lbl, _col, p_src, _sb, s_xy in raw_outputs:
+        if "col_y_prob" not in out or "exist_prob" not in out:
+            continue
+        ex_arr = np.asarray(out["exist_prob"], dtype=np.float32)
+        dec_w = max(1, int(out["col_y_prob"].shape[1]))
+        # Ignore obvious dead Pass-1 seeds before voting on curve direction (M3)
+        if p_src == "pass1_seed" and s_xy is not None:
+            sx_i = int(np.clip(round(s_xy[0]), 0, max(0, len(ex_arr) - 1)))
+            if float(np.max(ex_arr[max(0, sx_i - 6) : min(len(ex_arr), sx_i + 7)])) < 0.30:
+                continue
+        active_idx = np.where(ex_arr >= 0.5)[0]
+        if len(active_idx) < 4:
+            continue
+        # Ignore floating right-side clutter fragments when other origin-anchored curves exist
+        if float(active_idx[0]) / float(dec_w) > 0.30 and len(raw_outputs) > 1:
+            continue
+
+        dec_s = decode_monotonic_step_curve(
+            col_y_prob=out["col_y_prob"],
+            exist_prob=out["exist_prob"],
+            drop_prob=out.get("drop_prob"),
+            curve_type="survival",
+        )
+        dec_c = decode_monotonic_step_curve(
+            col_y_prob=out["col_y_prob"],
+            exist_prob=out["exist_prob"],
+            drop_prob=out.get("drop_prob"),
+            curve_type="cuminc",
+        )
+        if len(dec_s.steps_px) >= 2 and len(dec_c.steps_px) >= 2:
+            surv_energies.append(dec_s.dp_energy_per_col)
+            ci_energies.append(dec_c.dp_energy_per_col)
+
+        if "y_hat_col" in out:
+            y_hat = out["y_hat_col"]
+            sy = float(orig_h) / float(max(1, out["col_y_prob"].shape[0]))
+            _, y0_d = calib.px_to_data(np.array([crop_x0]), np.array([crop_y0 + y_hat[active_idx[0]] * sy]))
+            _, y1_d = calib.px_to_data(np.array([crop_x0]), np.array([crop_y0 + y_hat[active_idx[-1]] * sy]))
+            start_vals.append(float(y0_d[0]) / scale_div)
+            end_vals.append(float(y1_d[0]) / scale_div)
+
+    if surv_energies and ci_energies:
+        mean_es = float(np.mean(surv_energies))
+        mean_ec = float(np.mean(ci_energies))
+        margin = abs(mean_es - mean_ec)
+        if margin >= energy_margin_thresh:
+            winner: Literal["survival", "cuminc"] = "cuminc" if mean_ec < mean_es else "survival"
+            return winner, margin, False
+    else:
+        margin = 0.0
+
+    # Nearly flat curves (small DP energy margin): fall back to calibrated start/end vertical prior
+    if start_vals and float(np.mean(start_vals)) < 0.25 and float(np.mean(end_vals)) >= float(np.mean(start_vals)):
+        return "cuminc", margin, False
+    is_ambig = bool(
+        surv_energies
+        and start_vals
+        and (0.20 <= float(np.mean(start_vals)) <= 0.70)
+        and margin < energy_margin_thresh
+    )
+    return "survival", margin, is_ambig
 
 
 def run_stage3(
@@ -745,31 +850,25 @@ def run_stage3(
             raw_outputs.append((out, lbl, dom_col, "swatch", sb, None))
 
     if not raw_outputs:
-        state.needs_review = True
+        state.flag_review("no_arms_detected", latch=False)
         state.warnings.append("Stage 3 Pass-1 discovery found no curve seeds — add a manual click seed.")
 
-    # Auto-detect survival vs cumulative incidence from raw predicted endpoints unless overridden
+    # Auto-detect survival vs cumulative incidence via dual-direction Viterbi DP energies (M3)
     if curve_type_override is not None:
         ct: Literal["survival", "cuminc"] = curve_type_override
     else:
-        start_vals: list[float] = []
-        end_vals: list[float] = []
-        orig_h, orig_w = panel_rgb.shape[:2]
-        for out, *_ in raw_outputs:
-            ex = out["exist_prob"] >= 0.5
-            idx = np.where(ex)[0]
-            if len(idx) >= 2:
-                y_hat = out["y_hat_col"]
-                sy = float(orig_h) / float(max(1, out["col_y_prob"].shape[0]))
-                _, y0_d = state.calibration.px_to_data(np.array([crop_x0]), np.array([crop_y0 + y_hat[idx[0]] * sy]))
-                _, y1_d = state.calibration.px_to_data(np.array([crop_x0]), np.array([crop_y0 + y_hat[idx[-1]] * sy]))
-                scale_div = y_scale_divisor(state.calibration.y_scale)
-                start_vals.append(float(y0_d[0]) / scale_div)
-                end_vals.append(float(y1_d[0]) / scale_div)
-        if start_vals and float(np.mean(start_vals)) < 0.25 and float(np.mean(end_vals)) >= float(np.mean(start_vals)):
-            ct = "cuminc"
-        else:
-            ct = "survival"
+        ct, _ct_margin, ct_ambig = choose_curve_direction_by_viterbi(
+            raw_outputs=raw_outputs,
+            calib=state.calibration,
+            panel_rgb=panel_rgb,
+            crop_x0=crop_x0,
+            crop_y0=crop_y0,
+        )
+        if ct_ambig:
+            state.flag_review("curve_type_ambiguous", latch=True)
+            state.warnings.append(
+                f"Ambiguous survival vs cumulative-incidence direction (DP margin={_ct_margin:.3f} nats/col) — confirm curve type."
+            )
     state.curve_type = ct
 
     arms: list[ExtractedArm] = []
@@ -891,7 +990,7 @@ def run_stage3(
     # If every Pass-1 arm was rejected as spurious (rare degenerate plot), fall back to keeping original traces
     if not arms and rejected_arms:
         arms = [ra for ra, _ in rejected_arms]
-        state.needs_review = True
+        state.flag_review("all_arms_rejected_spurious", latch=True)
     elif rejected_arms:
         state.warnings.append(
             f"Rejected {len(rejected_arms)} spurious non-curve Pass-1 trace(s) "
@@ -928,7 +1027,7 @@ def run_stage3(
 
     for arm in arms:
         if arm.uncertainty_fraction > 0.15:
-            state.needs_review = True
+            state.flag_review("high_curve_uncertainty", latch=False)
             state.warnings.append(
                 f"Arm '{arm.label}' has elevated crossing/occlusion uncertainty ({arm.uncertainty_fraction:.0%} of columns)."
             )
@@ -944,7 +1043,7 @@ def run_stage3(
     match_warns: list[str] = []
     for m in state.arm_matches:
         if m.needs_review:
-            state.needs_review = True
+            state.flag_review("arm_match_uncertain", latch=False)
             match_warns.append(
                 f"Low-confidence arm-to-risk-row match for '{m.arm_label}' -> '{m.risk_row_label}' ({m.match_reason}) — please confirm."
             )

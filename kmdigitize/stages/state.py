@@ -114,6 +114,36 @@ class DigitizationState:
     _match_warnings: list[str] = field(default_factory=list)
     _stage4_warnings: list[str] = field(default_factory=list)
     needs_review: bool = False
+    review_reasons: list[str] = field(default_factory=list)
+    latched_review_reasons: set[str] = field(default_factory=set)
+    edit_provenance: list[str] = field(default_factory=list)
+
+    def flag_review(self, reason: str, latch: bool = True) -> None:
+        """Record a named review reason and set ``needs_review=True``.
+
+        Latched reasons survive ``refresh_needs_review()`` until explicitly cleared via
+        ``clear_review_reason()`` or a targeted user edit that resolves that reason.
+        """
+        r = str(reason).strip()
+        if not r:
+            return
+        if latch:
+            self.latched_review_reasons.add(r)
+        if r not in self.review_reasons:
+            self.review_reasons.append(r)
+        self.needs_review = True
+
+    def clear_review_reason(self, reason: str) -> None:
+        """Clear a specific latched review reason after explicit user confirmation/edit."""
+        r = str(reason).strip()
+        self.latched_review_reasons.discard(r)
+        self.review_reasons = [x for x in self.review_reasons if x != r]
+
+    def record_edit(self, action: str) -> None:
+        """Append a deduplicated provenance tag describing a user edit applied to this state."""
+        a = str(action).strip()
+        if a and a not in self.edit_provenance:
+            self.edit_provenance.append(a)
 
 
 def extract_n_from_label(text: str) -> Optional[int]:

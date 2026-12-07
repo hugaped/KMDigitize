@@ -689,6 +689,16 @@ def run_stage2(pipeline: Any, state: DigitizationState) -> None:
                 per_n_scale = detect_y_scale_from_title(joined)
                 if per_n_scale is not None:
                     cal_obj.y_scale = per_n_scale
+                elif (
+                    1.05 < max_y_in <= 5.0
+                    and not any(o.has_percent for o in state.y_ticks_obs)
+                    and not detect_percent_from_title(joined)
+                ):
+                    state.flag_review("y_scale_ambiguous", latch=True)
+                    state.warnings.append(
+                        f"Ambiguous Y-axis scale (max tick {max_y_in:g} <= 5 with no '%' or Y-title unit cue) — "
+                        "confirm whether percent cumulative incidence or Nelson-Aalen cumulative hazard."
+                    )
             elif cal_obj.y_scale == "proportion" and 0.0 < max_y_in <= 0.25 and detect_percent_from_title(joined):
                 cal_obj.y_scale = "percent"
                 state.warnings.append(
@@ -732,12 +742,18 @@ def run_stage2(pipeline: Any, state: DigitizationState) -> None:
         if (
             state.calibration.x_residual_px > 1.5
             or state.calibration.y_residual_px > 1.5
-            or any("Low x-axis RANSAC inlier" in w or "Low y-axis RANSAC inlier" in w for w in state.calibration.warnings)
+            or state.calibration.is_fallback
+            or state.calibration.x_slope <= 0.0
+            or state.calibration.y_slope >= 0.0
+            or any(
+                "Low x-axis RANSAC inlier" in w or "Low y-axis RANSAC inlier" in w or "RANSAC fallback" in w
+                for w in state.calibration.warnings
+            )
         ):
-            state.needs_review = True
+            state.flag_review("calibration_review", latch=False)
     else:
         # Partial fallback: preserve whichever axis DID pair >= 2 ticks instead of discarding both!
-        state.needs_review = True
+        state.flag_review("calibration_fallback", latch=False)
         state.warnings.append(
             f"Insufficient axis ticks paired (x={len(state.x_ticks_obs)}, y={len(state.y_ticks_obs)}) — "
             "using fallback pixel calibration; manual axis review required."
@@ -1046,7 +1062,7 @@ def run_stage2(pipeline: Any, state: DigitizationState) -> None:
                 state.risk_table = parsed_rt
                 state.warnings.extend(state.risk_table.warnings)
                 if any("review manually" in w or "check OCR" in w for w in state.risk_table.warnings):
-                    state.needs_review = True
+                    state.flag_review("risk_table_ocr_warning", latch=True)
         elif parsed_rt is not None:
             parsed_rt.row_colors_rgb = _sample_risk_table_row_colors(
                 state.image, eff_rt_box, parsed_rt, rt_panel_left_x
@@ -1054,7 +1070,7 @@ def run_stage2(pipeline: Any, state: DigitizationState) -> None:
             state.risk_table = parsed_rt
             state.warnings.extend(state.risk_table.warnings)
             if any("review manually" in w or "check OCR" in w for w in state.risk_table.warnings):
-                state.needs_review = True
+                state.flag_review("risk_table_ocr_warning", latch=True)
 
 
 def read_risk_table_cells(

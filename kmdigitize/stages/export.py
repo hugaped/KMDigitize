@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -111,6 +113,35 @@ def render_qc_overlay(
     return Image.fromarray(buf, mode="RGB")
 
 
+def _sanitize_json_value(obj: Any) -> Any:
+    """Recursively convert non-finite floats (NaN/Inf) to None so JSON output is strictly RFC-8259 valid (m15)."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, (np.floating,)):
+        fv = float(obj)
+        return fv if math.isfinite(fv) else None
+    if isinstance(obj, (np.integer,)):
+        return int(obj)
+    if isinstance(obj, (np.bool_,)):
+        return bool(obj)
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_value(v) for v in obj]
+    return obj
+
+
+def _surv_to_display_scale(val: float, eff_curve_type: str) -> float:
+    """Map survival probability S in [0, 1] to display scale: S (survival), 1-S (cuminc), or -ln(S) (cumhaz)."""
+    if not math.isfinite(val):
+        return float("nan")
+    if eff_curve_type == "cumhaz":
+        return float(-math.log(max(val, 1e-12)))
+    if eff_curve_type == "cuminc":
+        return float(1.0 - val)
+    return float(val)
+
+
 def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, Path]:
     """Export digitized curves, R/Stata-ready IPD CSV, summary stats JSON/CSVs, and QC overlay PNG."""
     out = Path(out_dir)
@@ -172,11 +203,17 @@ def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, P
             written["ipd_guyot_csv"] = ipd_g_path
 
     # 3. Summary stats (arms CSV, pairwise CSV, full structured JSON)
-    is_cuminc = state.curve_type == "cuminc"
-    lm_prefix = "F" if is_cuminc else "S"
+    # M19 fix: honour effective curve type ('cumhaz' -> H(t) = -ln S(t), 'cuminc' -> F(t) = 1 - S(t), 'survival' -> S(t))
+    eff_ct = _effective_curve_type(state)
+    is_cumhaz = eff_ct == "cumhaz"
+    is_cuminc = eff_ct == "cuminc"
+    reverses_bounds = is_cumhaz or is_cuminc
+    lm_prefix = "H" if is_cumhaz else ("F" if is_cuminc else "S")
+    fit_by_arm_id = {r.arm_id: r for r in state.arm_results_constrained}
     arm_rows: list[dict[str, object]] = []
     arm_json_rows: list[dict[str, object]] = []
     for st in state.arm_summaries:
+        fit_r = fit_by_arm_id.get(st.arm_id)
         row: dict[str, object] = {
             "arm_id": st.arm_id,
             "arm_label": st.arm_label,
@@ -188,12 +225,18 @@ def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, P
             "median_ci_upper": st.median_ci_upper,
             "rmst": st.rmst,
             "rmst_tau": st.rmst_tau,
+            "km_mae": (float(fit_r.km_mae) if fit_r is not None else None),
+            "risk_table_mae": (
+                float(fit_r.risk_table_mae)
+                if (fit_r is not None and fit_r.risk_table_mae is not None)
+                else None
+            ),
         }
         lm_json: dict[str, dict[str, float]] = {}
         for lt, (sv, ci_lo, ci_hi) in sorted(st.landmarks.items()):
-            val_out = (1.0 - sv) if is_cuminc else sv
-            lo_out = (1.0 - ci_hi) if is_cuminc else ci_lo
-            hi_out = (1.0 - ci_lo) if is_cuminc else ci_hi
+            val_out = _surv_to_display_scale(sv, eff_ct)
+            lo_out = _surv_to_display_scale(ci_hi if reverses_bounds else ci_lo, eff_ct)
+            hi_out = _surv_to_display_scale(ci_lo if reverses_bounds else ci_hi, eff_ct)
             row[f"landmark_{lm_prefix}_{lt:g}"] = val_out
             row[f"landmark_{lm_prefix}_{lt:g}_ci_lower"] = lo_out
             row[f"landmark_{lm_prefix}_{lt:g}_ci_upper"] = hi_out
@@ -213,9 +256,9 @@ def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, P
         if ens is not None and ens.landmark_intervals:
             jrow["ens_landmark_intervals"] = {
                 f"{lt:g}": {
-                    "p05": (1.0 - p95) if is_cuminc else p05,
-                    "p50": (1.0 - p50) if is_cuminc else p50,
-                    "p95": (1.0 - p05) if is_cuminc else p95,
+                    "p05": _surv_to_display_scale(p95 if reverses_bounds else p05, eff_ct),
+                    "p50": _surv_to_display_scale(p50, eff_ct),
+                    "p95": _surv_to_display_scale(p05 if reverses_bounds else p95, eff_ct),
                 }
                 for lt, (p05, p50, p95) in sorted(ens.landmark_intervals.items())
             }
@@ -225,7 +268,11 @@ def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, P
         pd.DataFrame(arm_rows).to_csv(arms_csv, index=False)
         written["summary_arms_csv"] = arms_csv
 
-    ens_hr_by_pair = {
+    # m15 fix: key pairwise ensemble intervals by (ref_arm_id, comp_arm_id) so duplicate labels never collide
+    ens_hr_by_pair_id = {
+        (e.ref_arm_id, e.comp_arm_id): e for e in state.ensemble_pairwise_hrs
+    }
+    ens_hr_by_pair_lbl = {
         (e.ref_arm_label, e.comp_arm_label): e for e in state.ensemble_pairwise_hrs
     }
     pw_rows: list[dict[str, object]] = []
@@ -240,10 +287,13 @@ def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, P
             "hr_ci_upper": c.hr_ci_upper,
             "cox_p_value": c.cox_p_value,
             "cox_converged": c.cox_converged,
+            "cox_separated": c.cox_separated,
             "logrank_chi2": c.logrank_chi2,
             "logrank_p_value": c.logrank_p_value,
         }
-        ehr = ens_hr_by_pair.get((c.ref_arm_label, c.comp_arm_label))
+        ehr = ens_hr_by_pair_id.get((c.ref_arm_id, c.comp_arm_id)) or ens_hr_by_pair_lbl.get(
+            (c.ref_arm_label, c.comp_arm_label)
+        )
         if ehr is not None:
             prow["ens_hr_p05"] = ehr.hr_p05
             prow["ens_hr_p50"] = ehr.hr_p50
@@ -259,10 +309,12 @@ def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, P
         "source_path": str(state.source_path) if state.source_path is not None else None,
         "source_kind": state.source_kind,
         "curve_type": state.curve_type,
-        "effective_curve_type": _effective_curve_type(state),
+        "effective_curve_type": eff_ct,
         "start_time": state.start_time,
         "deskew_angle_deg": state.deskew_angle_deg,
         "needs_review": state.needs_review,
+        "review_reasons": list(state.review_reasons),
+        "edit_provenance": list(state.edit_provenance),
         "warnings": state.warnings,
         "calibration": (
             {
@@ -311,7 +363,7 @@ def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, P
                 "rmst": ds.rmst,
                 "rmst_tau": ds.rmst_tau,
                 "landmarks": {
-                    f"{k:g}": ((1.0 - v) if is_cuminc else v) for k, v in ds.landmarks.items()
+                    f"{k:g}": _surv_to_display_scale(v, eff_ct) for k, v in ds.landmarks.items()
                 },
             }
             for ds in state.direct_curve_summaries
@@ -320,6 +372,8 @@ def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, P
         "pairwise_comparisons": pw_rows,
         "ensemble_pairwise_hrs": [
             {
+                "ref_arm_id": e.ref_arm_id,
+                "comp_arm_id": e.comp_arm_id,
                 "ref_arm_label": e.ref_arm_label,
                 "comp_arm_label": e.comp_arm_label,
                 "hr_p05": e.hr_p05,
@@ -331,7 +385,10 @@ def export_outputs(state: DigitizationState, out_dir: Path | str) -> dict[str, P
         ],
     }
     summary_json = out / "summary.json"
-    summary_json.write_text(json.dumps(summary_payload, indent=2), encoding="utf-8")
+    summary_json.write_text(
+        json.dumps(_sanitize_json_value(summary_payload), indent=2, allow_nan=False),
+        encoding="utf-8",
+    )
     written["summary_json"] = summary_json
 
     # 4. Closed-loop visual QC overlay PNG
