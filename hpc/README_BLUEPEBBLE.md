@@ -21,7 +21,7 @@ ssh hp17602@bp1-login.acrc.bris.ac.uk
 
 From Windows PowerShell in your `KMDigitize` root:
 ```powershell
-tar --exclude=".git" --exclude="data" --exclude="plots" --exclude="csvdat" --exclude=".Rproj.user" --exclude="__pycache__" -czf kmdigitize_src.tar.gz .
+tar --exclude=".git" --exclude="data" --exclude="outputs" --exclude="benchmarks" --exclude="weights" --exclude="weights_v2" --exclude="checkpoints" --exclude="logs" --exclude="plots" --exclude="csvdat" --exclude=".Rproj.user" --exclude=".pytest_cache" --exclude="__pycache__" -czf kmdigitize_src.tar.gz .
 scp kmdigitize_src.tar.gz hp17602@bp1-login.acrc.bris.ac.uk:/user/work/hp17602/
 ```
 
@@ -94,8 +94,8 @@ exit
 ## Step 5: Full-Scale Sharded Generation & Model Training
 
 ```bash
-# 1. Generate 200,000 Python multi-style + continuous-randomization plots
-#    into 100 WebDataset .tar shards (~55-65 GB total, only 100 GPFS files!)
+# 1. Generate 60,000 Python multi-style + continuous-randomization plots
+#    into 30 WebDataset .tar shards (only 30 GPFS files!)
 sbatch hpc/gen_data.slurm
 
 # (Optional) Generate 20,000 additional R/survminer plots once R packages are installed:
@@ -149,15 +149,18 @@ sbatch hpc/gen_data_sprint_c.slurm
 ln -sf /user/work/$USER/KMDigitize/data/synth_v2/shards/py_shard_*.tar \
        /user/work/$USER/KMDigitize/data/synth_v3_sprint_c/shards/
 
-# 3. Fine-tune Stage 1 (warm-started from checkpoints/stage1/run/weights/best.pt)
+# 3. Fine-tune Stage 1 (warm-started from checkpoints/stage1/run/weights/best.pt, lr0=2e-3, cos-lr, 20 epochs)
 sbatch hpc/train_stage1_sprint_c.slurm
 
-# 4. Fine-tune Stage 3 (warm-started from checkpoints/stage3_v2/best.pt, lr=8e-5, pass1-prob=0.25)
+# 4. Fine-tune Stage 3 (warm-started from checkpoints/stage3_v2/best.pt, lr=8e-5, pass1-prob=0.25, 8 epochs)
 sbatch hpc/train_stage3_sprint_c.slurm
 
-# 5. Export updated FP32 ONNX weights
-python -m kmdigitize.ml.export_onnx \
-    --stage1-ckpt checkpoints/stage1_sprint_c/run/weights/best.pt \
-    --stage3-ckpt checkpoints/stage3_sprint_c/best.pt \
-    --img-width 1024 --img-height 512 --out-dir weights_v2
+# 5. Export updated FP32 ONNX weights on a compute node (with B=2 ORT parity check)
+sbatch hpc/export_onnx_sprint_c.slurm
+```
+
+Then copy the exported `v2.0` ONNX weights back from **Windows PowerShell**:
+```powershell
+mkdir weights_v2 -Force
+scp hp17602@bp1-login.acrc.bris.ac.uk:/user/work/hp17602/KMDigitize/weights_v2/*.onnx .\weights_v2\
 ```

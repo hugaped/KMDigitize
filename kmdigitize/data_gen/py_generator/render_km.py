@@ -80,19 +80,42 @@ def _canvas_to_rgb(fig: plt.Figure) -> np.ndarray:
     return rgba[:, :, :3].copy()
 
 
-def _canvas_pdf_roundtrip(fig: plt.Figure, dpi: int) -> Optional[np.ndarray]:
+def _canvas_pdf_roundtrip(
+    fig: plt.Figure,
+    dpi: int,
+    target_h: Optional[int] = None,
+    target_w: Optional[int] = None,
+) -> Optional[np.ndarray]:
     try:
-        import fitz  # type: ignore[import-not-found]
+        import pymupdf as fitz  # type: ignore[import-not-found]
     except ImportError:
-        return None
+        try:
+            import fitz  # type: ignore[import-not-found]
+        except ImportError:
+            return None
     buf = io.BytesIO()
     fig.savefig(buf, format="pdf")
     buf.seek(0)
     doc = fitz.open(stream=buf.read(), filetype="pdf")
-    page = doc[0]
-    pix = page.get_pixmap(dpi=dpi, alpha=False)
-    arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
-    doc.close()
+    try:
+        page = doc[0]
+        pix = page.get_pixmap(dpi=dpi, alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, 3).copy()
+    finally:
+        doc.close()
+
+    if target_h is not None and target_w is not None and arr.shape[:2] != (target_h, target_w):
+        dh = arr.shape[0] - target_h
+        dw = arr.shape[1] - target_w
+        # Matplotlib Agg floors int(in*dpi) while PyMuPDF ceils (+1 px at right/bottom edge);
+        # cropping/padding by <=2 px preserves exact 0-px top-left coordinate alignment!
+        if abs(dh) <= 2 and abs(dw) <= 2:
+            out = np.full((target_h, target_w, 3), 255, dtype=np.uint8)
+            ch = min(target_h, arr.shape[0])
+            cw = min(target_w, arr.shape[1])
+            out[:ch, :cw] = arr[:ch, :cw]
+            return out
+        return None
     return arr
 
 
@@ -298,10 +321,13 @@ def generate_python_sample(
 
     ax.set_facecolor(style.panel_bg_color)
     span_x = study.max_time - study.start_time
-    x_pad_left = study.start_time - span_x * (
-        float(rng.uniform(0.045, 0.065)) if style.risk_table_space_thousands else float(rng.uniform(0.015, 0.035))
+    if style.risk_table_space_thousands or style.risk_table_full_grid:
+        x_pad_left = study.start_time - span_x * float(rng.uniform(0.055, 0.075))
+    else:
+        x_pad_left = study.start_time - span_x * float(rng.uniform(0.015, 0.035))
+    x_pad_right = study.max_time + span_x * (
+        float(rng.uniform(0.045, 0.070)) if style.risk_table_full_grid else float(rng.uniform(0.025, 0.065))
     )
-    x_pad_right = study.max_time + span_x * float(rng.uniform(0.025, 0.065))
     y_span = style.y_max - style.y_min
 
     # If SAS inside-panel risk table, expand y_lim downward to reserve clean space above x-axis!
@@ -309,9 +335,17 @@ def generate_python_sample(
         extra_y_bot = y_span * (0.06 + 0.052 * study.n_arms)
     else:
         extra_y_bot = 0.03 * y_span
+    # Reserve clean top headroom strictly above y_max when drawing a colored top banner inside the panel
+    extra_y_top = (0.16 * y_span) if style.has_colored_top_banner else (0.04 * y_span)
+
+    y_lo_lim = style.y_min - extra_y_bot
+    y_hi_lim = style.y_max + extra_y_top
+    y_lim_span = max(y_hi_lim - y_lo_lim, 1e-9)
+    y_min_axes = (style.y_min - y_lo_lim) / y_lim_span
+    y_max_axes = (style.y_max - y_lo_lim) / y_lim_span
 
     ax.set_xlim(x_pad_left, x_pad_right)
-    ax.set_ylim(style.y_min - extra_y_bot, style.y_max + 0.04 * y_span)
+    ax.set_ylim(y_lo_lim, y_hi_lim)
 
     # Spines: spineless ggplot2/theme_minimal/BMJ modes OR traditional spines/detached axes!
     if style.spineless_mode in ("minimal_grid", "ggplot_grey_spineless"):
@@ -378,7 +412,12 @@ def generate_python_sample(
 
     # Major Y ticks (including Nelson-Aalen cumhaz > 1.0, Stata leading dot, sparse Prism & tight cuminc!)
     if style.is_cumhaz:
-        y_step = 0.25 if y_span <= 1.55 else 0.50
+        if style.y_max <= 1.25:
+            y_step = 0.20
+        elif y_span <= 1.55:
+            y_step = 0.25
+        else:
+            y_step = 0.50
         y_ticks_raw = np.arange(style.y_min, style.y_max + y_step * 0.01, y_step)
         y_tick_vals = [float(round(v, 4)) for v in y_ticks_raw if v <= style.y_max + 1e-6]
     elif style.sparse_3_yticks and style.y_min == 0.0 and style.y_max in (1.0, 100.0):
@@ -759,15 +798,24 @@ def generate_python_sample(
     # 7. Legends & Swatch-Free Labelling Modes
     legend_obj = None
     direct_label_artists = []
+    inside_leg_corner: Optional[str] = None
     if style.legend_mode == "inside":
         loc = "upper right" if (style.curve_type == "survival" and style.inset_style != "booktabs_table") else (
             "lower left" if style.curve_type == "survival" else "upper left"
         )
-        legend_obj = ax.legend(
-            handles=extra_leg_handles, loc=loc,
-            frameon=style.legend_frame, fontsize=style.font_size * 0.84,
-            facecolor="white", framealpha=0.92, edgecolor="#888888",
+        inside_leg_corner = loc.replace(" ", "_")
+        leg_kwargs: dict = dict(
+            handles=extra_leg_handles,
+            loc=loc,
+            frameon=style.legend_frame,
+            fontsize=style.font_size * 0.84,
+            facecolor="white",
+            framealpha=0.92,
+            edgecolor="#888888",
         )
+        if style.has_colored_top_banner and loc.startswith("upper"):
+            leg_kwargs["bbox_to_anchor"] = (0.99 if "right" in loc else 0.01, max(0.55, y_max_axes - 0.01))
+        legend_obj = ax.legend(**leg_kwargs)
     elif style.legend_mode == "top":
         legend_obj = ax.legend(
             handles=extra_leg_handles, loc="lower center",
@@ -893,25 +941,60 @@ def generate_python_sample(
 
     # 8b. Sprint C Bold In-Panel Negative Distractors (explicitly supervised in nuisance_mask + inset_boxes!)
     # (a) Embedded clinical HR / median / landmark summary table WITH horizontal rules INSIDE the plot panel!
+    banner_artist_pairs: list[tuple] = []
+    callout_nuisance_artists: list = []
     if style.has_in_panel_summary_table and study.n_arms >= 2:
         hr_t = float(np.exp(rng.normal(-0.22, 0.30)))
         hr_lo_t = hr_t * float(rng.uniform(0.74, 0.88))
         hr_hi_t = hr_t * float(rng.uniform(1.12, 1.36))
-        # Place in upper-right for survival (away from legend if needed) or upper-left for cuminc/cumhaz
-        if style.curve_type == "survival":
-            tx0 = 0.44 if style.legend_mode != "inside" else 0.04
-            ty0 = 0.66 if style.legend_mode != "inside" else 0.16
-            if has_inside_sas_tbl and ty0 < 0.28:
-                ty0 = 0.64
-        else:
-            tx0 = 0.04 if style.legend_mode != "inside" else 0.46
-            ty0 = 0.66 if style.legend_mode != "inside" else 0.08
-        tw = 0.56
-        tx0 = float(np.clip(tx0, 0.02, 0.98 - tw))
+        tw = 0.44
         n_rows_t = min(3, study.n_arms)
-        th = 0.078 * (n_rows_t + 2)
-        ty1 = min(0.96, ty0 + th)
-        ty0 = max(0.05, ty1 - th)
+        th = 0.068 * (n_rows_t + 2)
+        safe_y_bot = float(max(0.04, y_min_axes + (0.04 if has_inside_sas_tbl else 0.02)))
+        safe_y_top = float(min(0.96, (y_max_axes - 0.02) if style.has_colored_top_banner else 0.96))
+        if safe_y_top - safe_y_bot < th + 0.02:
+            th = max(0.18, safe_y_top - safe_y_bot - 0.02)
+
+        # Evaluate all 4 corners dynamically and pick the emptiest corner so opaque tables never bury curves!
+        pref_order = (
+            ("upper_right", "lower_left", "lower_right", "upper_left")
+            if style.curve_type == "survival"
+            else ("upper_left", "lower_right", "upper_right", "lower_left")
+        )
+        corner_coords = {
+            "upper_right": (0.97 - tw, safe_y_top - th),
+            "lower_left": (0.03, safe_y_bot),
+            "lower_right": (0.97 - tw, safe_y_bot),
+            "upper_left": (0.03, safe_y_top - th),
+        }
+        x_lim_span = max(x_pad_right - x_pad_left, 1e-9)
+        best_corner = None
+        best_score = (10**9, 10**9)
+        for rank_i, cname in enumerate(pref_order):
+            if cname == inside_leg_corner:
+                continue
+            cx0, cy0 = corner_coords[cname]
+            t_lo = x_pad_left + cx0 * x_lim_span
+            t_hi = x_pad_left + (cx0 + tw) * x_lim_span
+            t_probe = np.linspace(max(study.start_time, t_lo), min(study.max_time, t_hi), 25)
+            hits = 0
+            for arm_chk in study.arms:
+                yv_chk = _transform_y(arm_chk.survival, style)
+                for tp in t_probe:
+                    yp_data = _eval_step_at(arm_chk.times, yv_chk, float(tp))
+                    yp_ax = (yp_data - y_lo_lim) / y_lim_span
+                    if (cy0 - 0.02) <= yp_ax <= (cy0 + th + 0.02):
+                        hits += 1
+            cand_score = (hits, rank_i)
+            if cand_score < best_score:
+                best_score = cand_score
+                best_corner = (cx0, cy0)
+
+        assert best_corner is not None
+        tx0, ty0 = best_corner
+        tx0 = float(np.clip(tx0, 0.02, 0.98 - tw))
+        ty1 = float(min(safe_y_top, ty0 + th))
+        ty0 = float(max(safe_y_bot, ty1 - th))
         # Outer white panel + shaded header + dark/colored horizontal booktabs divider rules!
         bg_rect = plt.Rectangle(
             (tx0, ty0), tw, ty1 - ty0, transform=ax.transAxes,
@@ -934,9 +1017,9 @@ def generate_python_sample(
                 [tx0, tx0 + tw], [ry_rule, ry_rule], transform=ax.transAxes,
                 color=rule_col, linewidth=1.1, zorder=7.3,
             )
-        tbl_in_fs = style.font_size * 0.54
+        tbl_in_fs = style.font_size * 0.49
         ax.text(
-            tx0 + 0.02, ty1 - 0.5 * hdr_h, "Arm            Med   12m",
+            tx0 + 0.02, ty1 - 0.5 * hdr_h, "Arm         Med  Mid",
             transform=ax.transAxes, family="monospace", fontsize=tbl_in_fs,
             fontweight="bold", color="#111111", va="center", ha="left", clip_on=True, zorder=7.4,
         )
@@ -945,21 +1028,21 @@ def generate_python_sample(
             ry_c = ty1 - (ri_t + 1.5) * hdr_h
             # Small colored swatch rule inside the embedded table
             ax.plot(
-                [tx0 + 0.015, tx0 + 0.052], [ry_c, ry_c], transform=ax.transAxes,
+                [tx0 + 0.015, tx0 + 0.048], [ry_c, ry_c], transform=ax.transAxes,
                 color=style.colors[arm_t.arm_id], linestyle=style.linestyles[arm_t.arm_id],
                 linewidth=1.5, zorder=7.4,
             )
             med_s = f"{arm_t.median_true:.1f}" if arm_t.median_true is not None else "NR"
             lm_v = _eval_step_at(arm_t.times, arm_t.survival, study.start_time + 0.5 * span_x) * 100.0
             ax.text(
-                tx0 + 0.064, ry_c, f"{arm_t.label[:11]:<11s} {med_s:>4s} {lm_v:4.0f}%",
+                tx0 + 0.058, ry_c, f"{arm_t.label[:9]:<9s} {med_s:>4s} {lm_v:3.0f}%",
                 transform=ax.transAxes, family="monospace", fontsize=tbl_in_fs,
                 color="#111111", va="center", ha="left", clip_on=True, zorder=7.4,
             )
         ax.text(
             tx0 + 0.02, ty0 + 0.5 * hdr_h,
             f"HR {hr_t:.2f} (95% CI {hr_lo_t:.2f}–{hr_hi_t:.2f})",
-            transform=ax.transAxes, fontsize=tbl_in_fs * 1.04, fontweight="bold",
+            transform=ax.transAxes, fontsize=tbl_in_fs * 1.02, fontweight="bold",
             color="#111111", va="center", ha="left", clip_on=True, zorder=7.4,
         )
         # Mask the entire embedded table & rules strictly into nuisance_mask!
@@ -969,35 +1052,49 @@ def generate_python_sample(
             )
         )
 
-    # (b) Bold colored top banner / subgroup header hugging the top of the panel (impower150 / rungji!)
+    # (b) Bold colored top banner / subgroup header strictly ABOVE y_max inside top headroom of panel!
     if style.has_colored_top_banner:
-        banner_txt = str(
-            rng.choice([
+        if style.is_cumhaz:
+            banner_pool = [
+                "Cumulative Hazard — Intention-to-Treat Cohort",
+                "Nelson-Aalen Analysis: Primary Endpoint",
+                "Subgroup Analysis: High-Risk Population",
+            ]
+        elif style.curve_type == "cuminc":
+            banner_pool = [
+                "Cumulative Incidence — Primary Endpoint",
+                "Subgroup Analysis: High-Risk Cohort",
+                "Kaplan-Meier Failure Analysis (ITT)",
+            ]
+        else:
+            banner_pool = [
                 "Overall Survival — PD-L1 TC3 or IC3 Population",
                 "Progression-Free Survival (Intention-to-Treat)",
                 "Subgroup Analysis: Non-Squamous Histology",
                 "Primary Endpoint: Event-Free Survival",
                 "Kaplan-Meier Analysis — High-Risk Cohort",
-            ])
-        )
+            ]
+        banner_txt = str(rng.choice(banner_pool))
         b_col = style.colors[int(rng.integers(0, len(style.colors)))] if rng.random() < 0.70 else "#1B365D"
-        inside_top = bool(rng.random() < 0.55)
-        b_y = float(rng.uniform(0.90, 0.97)) if inside_top else float(rng.uniform(0.97, 1.01))
-        bar_y = (b_y - 0.065) if inside_top else (b_y - 0.012)
-        ax.plot(
+        # Place bar and text strictly in the reserved headroom [y_max_axes + 0.02, 0.99] so:
+        # 1) survival curves at S(t)=1.0 are NEVER overwritten,
+        # 2) nuisance_mask stays 100% disjoint from arm_masks, and
+        # 3) text never spills above y_axes=1.0 into horizontal_y_title!
+        bar_y = float(min(0.915, y_max_axes + 0.024))
+        b_y = float(min(0.985, bar_y + 0.014))
+        bar_line, = ax.plot(
             [0.02, 0.98], [bar_y, bar_y], transform=ax.transAxes,
-            color=b_col, linewidth=float(rng.uniform(1.5, 2.8)), alpha=0.90, zorder=7.2,
-            clip_on=False,
+            color=b_col, linewidth=float(rng.uniform(1.5, 2.6)), alpha=0.90, zorder=7.2,
         )
         b_art = ax.text(
             0.03, b_y, banner_txt, transform=ax.transAxes,
-            fontsize=style.font_size * 0.90, fontweight="bold", color=b_col,
-            va=("top" if inside_top else "bottom"), ha="left", zorder=7.3,
-            bbox=dict(facecolor="white", edgecolor="none", pad=1.0, alpha=0.82),
+            fontsize=style.font_size * 0.84, fontweight="bold", color=b_col,
+            va="bottom", ha="left", clip_on=True, zorder=7.3,
+            bbox=dict(facecolor="white", edgecolor="none", pad=0.8, alpha=0.82),
         )
-        inset_artists.append(b_art)
-        nuis_y0 = max(0.0, bar_y - 0.015)
-        nuis_h = min(1.0 - nuis_y0, 0.11 if inside_top else 0.05)
+        banner_artist_pairs.append((b_art, bar_line))
+        nuis_y0 = float(min(0.96, y_max_axes + 0.014))
+        nuis_h = float(max(0.02, 0.995 - nuis_y0))
         nuisance_draw_fns.append(
             lambda a_m, ny0=nuis_y0, nh=nuis_h: a_m.add_patch(
                 plt.Rectangle((0.01, ny0), 0.98, nh, transform=a_m.transAxes, facecolor="black", edgecolor="none")
@@ -1010,8 +1107,11 @@ def generate_python_sample(
         y0_c = _eval_step_at(study.arms[0].times, _transform_y(study.arms[0].survival, style), t_call)
         y1_c = _eval_step_at(study.arms[1].times, _transform_y(study.arms[1].survival, style), t_call)
         y_mid_c = 0.5 * (y0_c + y1_c)
-        diff_pct = abs(y0_c - y1_c) * (1.0 if style.y_scale == "percent" else 100.0)
-        call_txt = f"Δ = {diff_pct:.1f}%" if rng.random() < 0.55 else "Log-rank P = 0.004"
+        if style.is_cumhaz:
+            call_txt = f"ΔH = {abs(y0_c - y1_c):.2f}" if rng.random() < 0.55 else "Log-rank P = 0.004"
+        else:
+            diff_pct = abs(y0_c - y1_c) * (1.0 if style.y_scale == "percent" else 100.0)
+            call_txt = f"Δ = {diff_pct:.1f}%" if rng.random() < 0.55 else "Log-rank P = 0.004"
         tx_c = float(np.clip(t_call + span_x * (0.14 if t_call < study.start_time + 0.55 * span_x else -0.22), study.start_time + 0.05 * span_x, study.max_time - 0.12 * span_x))
         ty_c = float(np.clip(y_mid_c + y_span * (0.14 if y_mid_c < style.y_min + 0.65 * y_span else -0.14), style.y_min + 0.12 * y_span, style.y_max - 0.12 * y_span))
         c_ann = ax.annotate(
@@ -1022,6 +1122,7 @@ def generate_python_sample(
             zorder=7.2,
         )
         inset_artists.append(c_ann)
+        callout_nuisance_artists.append(c_ann)
         nuisance_draw_fns.append(
             lambda a_m, tc=t_call, ym=y_mid_c, x2=tx_c, y2=ty_c: a_m.plot([tc, x2], [ym, y2], color="black", linewidth=2.5)
         )
@@ -1153,15 +1254,16 @@ def generate_python_sample(
                 # Swatch-only row icon (#66 Frontiers): short coloured line + '+' marker, no text!
                 sx0 = x_pad_left - span_x * 0.075
                 sx1 = x_pad_left - span_x * 0.025
-                ax_tbl.plot(
+                sw_l1, = ax_tbl.plot(
                     [sx0, sx1], [row_y, row_y],
                     color=style.colors[arm.arm_id], linestyle=style.linestyles[arm.arm_id],
                     linewidth=style.linewidths[arm.arm_id], clip_on=False,
                 )
-                ax_tbl.plot(
+                sw_l2, = ax_tbl.plot(
                     [0.5 * (sx0 + sx1)], [row_y],
                     marker="+", markersize=4.5, color=style.colors[arm.arm_id], clip_on=False,
                 )
+                risk_extra_artists.extend([sw_l1, sw_l2])
 
             num_color = style.colors[arm.arm_id] if style.risk_table_colored_numbers else "#111111"
             row_arts, row_txts = [], []
@@ -1212,7 +1314,7 @@ def generate_python_sample(
     img_h, img_w = rgb.shape[:2]
     pdf_used = False
     if try_pdf_roundtrip and rng.random() < 0.35:
-        pdf_rgb = _canvas_pdf_roundtrip(fig, dpi=style.dpi)
+        pdf_rgb = _canvas_pdf_roundtrip(fig, dpi=style.dpi, target_h=img_h, target_w=img_w)
         if pdf_rgb is not None and pdf_rgb.shape[:2] == (img_h, img_w):
             rgb = pdf_rgb
             pdf_used = True
@@ -1263,6 +1365,23 @@ def generate_python_sample(
 
     legend_box = _clip_box(_bbox_mpl_to_img(legend_obj.get_window_extent(renderer=renderer), img_h)) if legend_obj is not None else None
     inset_boxes = [_clip_box(_bbox_mpl_to_img(art.get_window_extent(renderer=renderer), img_h)) for art in inset_artists]
+    for b_txt_art, b_bar_art in banner_artist_pairs:
+        bt_b = _clip_box(_bbox_mpl_to_img(b_txt_art.get_window_extent(renderer=renderer), img_h))
+        bl_b = _clip_box(_bbox_mpl_to_img(b_bar_art.get_window_extent(renderer=renderer), img_h))
+        inset_boxes.append(
+            _clip_box(
+                BBox(
+                    x1=min(bt_b.x1, bl_b.x1),
+                    y1=min(bt_b.y1, bl_b.y1),
+                    x2=max(bt_b.x2, bl_b.x2),
+                    y2=max(bt_b.y2, bl_b.y2),
+                )
+            )
+        )
+    callout_nuis_boxes = [
+        _clip_box(_bbox_mpl_to_img(ca.get_window_extent(renderer=renderer), img_h))
+        for ca in callout_nuisance_artists
+    ]
     for ann in direct_label_artists:
         inset_boxes.append(_clip_box(_bbox_mpl_to_img(ann.get_window_extent(renderer=renderer), img_h)))
     if zoom_inset_ax is not None:
@@ -1395,6 +1514,15 @@ def generate_python_sample(
     else:
         nuisance_mask = np.zeros((img_h, img_w), dtype=np.uint8)
 
+    if callout_nuis_boxes:
+        any_arm = np.max(arm_masks, axis=0) > 0
+        for cb in callout_nuis_boxes:
+            cx0, cy0 = max(0, int(np.floor(cb.x1))), max(0, int(np.floor(cb.y1)))
+            cx1, cy1 = min(img_w, int(np.ceil(cb.x2))), min(img_h, int(np.ceil(cb.y2)))
+            if cx1 > cx0 and cy1 > cy0:
+                sub_nuis = nuisance_mask[cy0:cy1, cx0:cx1]
+                sub_nuis[~any_arm[cy0:cy1, cx0:cx1]] = 1
+
     plt.close(fig)
 
     censor_kp_arr = (
@@ -1468,8 +1596,9 @@ def generate_python_sample(
     if out_dir is not None:
         sample_dir = Path(out_dir) / sample_id
         sample_dir.mkdir(parents=True, exist_ok=True)
-        q = meta.degradation.jpeg_quality or 92
-        img.save(sample_dir / meta.image_file, format="JPEG", quality=q)
+        # Avoid destructive double low-Q JPEG compression when apply_realistic_degradations already compressed img!
+        save_q = 92 if meta.degradation.jpeg_quality is not None else 92
+        img.save(sample_dir / meta.image_file, format="JPEG", quality=save_q)
         save_sample_bundle(
             sample_dir=sample_dir,
             meta=meta,

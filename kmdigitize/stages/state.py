@@ -25,6 +25,7 @@ from kmdigitize.reconstruction.stats import (
     _km_eval_at,
 )
 from kmdigitize.schema import BBox
+from kmdigitize.vector_pdf.extractor import VectorKMExtraction
 
 
 _N_IN_LABEL_RE = re.compile(r"(?:\b[nN]\s*[:=]\s*|\(\s*[nN]\s*[:=]?\s*)([\d,]+)\s*\)?")

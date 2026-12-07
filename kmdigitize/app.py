@@ -4649,6 +4649,22 @@ def run_streamlit_app() -> None:
                 mime="text/csv",
                 use_container_width=True,
             )
+        elif "ipd_weighted.csv" in files_map:
+            dl_cols[1].download_button(
+                "Download ipd_weighted.csv",
+                data=files_map["ipd_weighted.csv"],
+                file_name=f"{stem}_ipd_weighted.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+        elif "ipd.csv.gz" in files_map:
+            dl_cols[1].download_button(
+                "Download ipd.csv.gz",
+                data=files_map["ipd.csv.gz"],
+                file_name=f"{stem}_ipd.csv.gz",
+                mime="application/gzip",
+                use_container_width=True,
+            )
         if "curves.csv" in files_map:
             dl_cols[2].download_button(
                 "Download curves.csv",

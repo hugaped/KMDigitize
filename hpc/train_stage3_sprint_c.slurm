@@ -35,11 +35,26 @@ nvidia-smi
 
 SHARD_SRC="/user/work/${USER}/KMDigitize/data/synth_v3_sprint_c/shards"
 shopt -s nullglob
+SC_TARS=("${SHARD_SRC}"/sprint_c_shard_*.tar)
+BASE_TARS=("${SHARD_SRC}"/py_shard_*.tar)
 TARS=("${SHARD_SRC}"/*.tar)
-if [ "${#TARS[@]}" -eq 0 ]; then
-    echo "ERROR: No .tar shards found in ${SHARD_SRC}. Run hpc/gen_data_sprint_c.slurm first." >&2
+if [ "${#SC_TARS[@]}" -eq 0 ]; then
+    echo "ERROR: No sprint_c_shard_*.tar found in ${SHARD_SRC}. Run hpc/gen_data_sprint_c.slurm first." >&2
     exit 1
 fi
+if [ "${#BASE_TARS[@]}" -eq 0 ]; then
+    echo "ERROR: No baseline py_shard_*.tar symlinks found in ${SHARD_SRC}." >&2
+    echo "Link baseline shards first to prevent catastrophic forgetting:" >&2
+    echo "  ln -sf /user/work/\${USER}/KMDigitize/data/synth_v2/shards/py_shard_*.tar ${SHARD_SRC}/" >&2
+    exit 1
+fi
+for f in "${TARS[@]}"; do
+    if [ ! -e "${f}" ]; then
+        echo "ERROR: Broken symlink detected in ${SHARD_SRC}: ${f}" >&2
+        exit 1
+    fi
+done
+echo "Verified mixed Stage 3 dataset: ${#BASE_TARS[@]} baseline + ${#SC_TARS[@]} Sprint C (${#TARS[@]} total shards)"
 
 SCRATCH_BASE="${TMPDIR:-/tmp}"
 LOCAL_SHARDS="${SCRATCH_BASE}/kmdig_shards_sc_${SLURM_JOB_ID}"

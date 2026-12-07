@@ -176,3 +176,96 @@ def test_sprint_c_tar_shard_stage1_and_stage3_loaders(tmp_path: Path) -> None:
         assert item["y_col"].shape == (256,)
         assert np.isfinite(item["panel_input"]).all()
     idx.close()
+
+
+def test_sprint_c_pre_hpc_mask_pdf_cumhaz_and_type_hint_fixes(tmp_path: Path) -> None:
+    """Verify pre-HPC fixes: PDF roundtrip shape parity, disjoint colored banner, cumhaz 1.2 ticks, atomic tar, type hints."""
+    import subprocess
+    import sys
+    import typing
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    from kmdigitize.data_gen.py_generator.render_km import _canvas_pdf_roundtrip, _canvas_to_rgb
+    from kmdigitize.stages.state import DigitizationState
+
+    # 1. DigitizationState type hints resolve cleanly
+    hints = typing.get_type_hints(DigitizationState)
+    assert "vector_extraction" in hints
+
+    # 2. PDF roundtrip matches exact Agg (H, W) across arbitrary non-integer inch*dpi canvases
+    rng = np.random.default_rng(77)
+    for _ in range(5):
+        w_in = float(rng.uniform(6.2, 9.6))
+        h_in = w_in * float(rng.uniform(0.64, 0.90))
+        dpi = int(rng.integers(100, 220))
+        fig = plt.figure(figsize=(w_in, h_in), dpi=dpi)
+        rgb = _canvas_to_rgb(fig)
+        pdf = _canvas_pdf_roundtrip(fig, dpi=dpi, target_h=rgb.shape[0], target_w=rgb.shape[1])
+        plt.close(fig)
+        if pdf is not None:
+            assert pdf.shape == rgb.shape
+
+    # 3. Colored top banner stays strictly disjoint from S(t)=1.0 arm_masks and inside plot_panel
+    checked_banner = 0
+    for s in range(25):
+        rng = np.random.default_rng(4100 + s)
+        _, meta, arm_masks, _, nuis = generate_python_sample(
+            f"bn_{s}", rng, out_dir=None, hard_case=True, try_pdf_roundtrip=False,
+            profile="sprint_c", force_archetype="in_panel_distractors",
+        )
+        if "colored_top_banner" in meta.difficulty_tags and abs(meta.degradation.rotation_deg) < 0.1:
+            checked_banner += 1
+            p = meta.layout.plot_panel
+            # Banner must sit strictly inside the top headroom of plot_panel (never spilling above panel.y1)
+            banner_boxes = [b for b in meta.layout.inset_boxes if b.width >= 0.70 * p.width and b.y1 < p.y1 + 0.20 * p.height]
+            assert len(banner_boxes) >= 1, "Expected full-width banner inset_box covering text + horizontal bar"
+            bb = banner_boxes[0]
+            assert bb.y1 >= p.y1 - 2.0, f"Banner spilled above plot_panel: bb.y1={bb.y1} < p.y1={p.y1}"
+            bx0, by0 = max(0, int(np.floor(bb.x1))), max(0, int(np.floor(bb.y1)))
+            bx1, by1 = min(meta.image_width, int(np.ceil(bb.x2))), min(meta.image_height, int(np.ceil(bb.y2)))
+            all_arm = np.max(arm_masks, axis=0) > 0
+            # Zero overlap between the colored top banner box and actual survival/cuminc curves
+            assert int(all_arm[by0:by1, bx0:bx1].sum()) == 0
+            assert int(nuis[by0:by1, bx0:bx1].sum()) > 50
+            if checked_banner >= 3:
+                break
+    assert checked_banner >= 3
+
+    # 4. Every cumhaz_gt1 sample (including y_max == 1.2) must have at least one y_tick > 1.0
+    checked_ch = 0
+    for s in range(30):
+        rng = np.random.default_rng(4200 + s)
+        _, meta, _, _, _ = generate_python_sample(
+            f"ch12_{s}", rng, out_dir=None, hard_case=False, try_pdf_roundtrip=False,
+            profile="sprint_c", force_archetype="cumhaz_stata",
+        )
+        if "cumhaz_gt1" in meta.difficulty_tags:
+            checked_ch += 1
+            assert any(t.value > 1.0 + 1e-6 for t in meta.y_ticks), (
+                f"cumhaz_gt1 y_max={meta.y_limits[1]} had no y_tick > 1.0: {[t.value for t in meta.y_ticks]}"
+            )
+            if checked_ch >= 5:
+                break
+    assert checked_ch >= 5
+
+    # 5. CLI atomic --tar-shard writes clean shard with no leftover .tmp files
+    out_tar = tmp_path / "atomic_test.tar"
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "kmdigitize.data_gen.py_generator.cli",
+            "--tar-shard", str(out_tar), "--n-samples", "3", "--seed", "999",
+            "--workers", "1", "--profile", "sprint_c",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out_tar.exists()
+    assert not list(tmp_path.glob("*.tmp*"))
+    idx = ShardedSampleIndex(tmp_path)
+    assert len(idx) == 3
+    idx.close()
+

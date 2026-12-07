@@ -98,7 +98,7 @@ def render_qc_overlay(
             )
 
     status_tag = "NEEDS REVIEW" if state.needs_review else "OK"
-    title = f"KMDigitize QC [{state.source_kind} | {state.curve_type} | {status_tag}]"
+    title = f"KMDigitize QC [{state.source_kind} | {_effective_curve_type(state)} | {status_tag}]"
     ax.set_title(title, fontsize=10, pad=6)
     handles, _labels = ax.get_legend_handles_labels()
     if handles:

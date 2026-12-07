@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import tarfile
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
@@ -189,19 +190,32 @@ def main() -> None:
 
     if args.tar_shard is not None:
         args.tar_shard.parent.mkdir(parents=True, exist_ok=True)
+        tmp_tar = args.tar_shard.with_name(f"{args.tar_shard.name}.tmp.{os.getpid()}")
         tasks_m = [
             (i, args.seed, args.hard_case_prob, args.exclude_engine, args.continuous_prob, args.profile, args.force_archetype)
             for i in range(args.n_samples)
         ]
-        with tarfile.open(args.tar_shard, "w") as tf:
-            if args.workers > 1:
-                with ProcessPoolExecutor(max_workers=args.workers) as pool:
-                    for sid, img, meta, arm_masks, censor_kps, nuis in pool.map(_worker_generate_in_memory, tasks_m):
-                        write_sample_to_tar(tf, sid, img, meta, arm_masks, censor_kps, nuis, jpeg_quality=meta.degradation.jpeg_quality or 90)
-            else:
-                for t in tasks_m:
-                    sid, img, meta, arm_masks, censor_kps, nuis = _worker_generate_in_memory(t)
-                    write_sample_to_tar(tf, sid, img, meta, arm_masks, censor_kps, nuis, jpeg_quality=meta.degradation.jpeg_quality or 90)
+        try:
+            with tarfile.open(tmp_tar, "w") as tf:
+                if args.workers > 1:
+                    with ProcessPoolExecutor(max_workers=args.workers) as pool:
+                        for sid, img, meta, arm_masks, censor_kps, nuis in pool.map(_worker_generate_in_memory, tasks_m):
+                            # apply_realistic_degradations already baked in single-pass JPEG ringing; save at q=92 to avoid double low-Q compression
+                            save_q = 92 if meta.degradation.jpeg_quality is not None else 90
+                            write_sample_to_tar(tf, sid, img, meta, arm_masks, censor_kps, nuis, jpeg_quality=save_q)
+                else:
+                    for t in tasks_m:
+                        sid, img, meta, arm_masks, censor_kps, nuis = _worker_generate_in_memory(t)
+                        save_q = 92 if meta.degradation.jpeg_quality is not None else 90
+                        write_sample_to_tar(tf, sid, img, meta, arm_masks, censor_kps, nuis, jpeg_quality=save_q)
+            os.replace(tmp_tar, args.tar_shard)
+        except BaseException:
+            if tmp_tar.exists():
+                try:
+                    tmp_tar.unlink()
+                except OSError:
+                    pass
+            raise
         print(f"Wrote {args.n_samples} samples into tar shard {args.tar_shard} ({args.tar_shard.stat().st_size / 1e6:.2f} MB)")
         return
 

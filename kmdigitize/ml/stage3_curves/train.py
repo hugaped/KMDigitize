@@ -171,7 +171,10 @@ def main() -> None:
     val_pass1_loader = DataLoader(val_pass1_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=True)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = KMCurveExtractorNet(backbone_name=args.backbone, pretrained=True).to(device)
+    last_ckpt = args.out_dir / "last.pt"
+    will_resume = args.resume == "auto" and last_ckpt.exists()
+    need_pretrained = (not will_resume) and (args.init_weights is None)
+    model = KMCurveExtractorNet(backbone_name=args.backbone, pretrained=need_pretrained).to(device)
     ema_model = copy.deepcopy(model).eval()
     for p in ema_model.parameters():
         p.requires_grad_(False)
@@ -206,9 +209,9 @@ def main() -> None:
     resume_batch = 0
     global_step = 0
     best_val_mae = float("inf")
-    last_ckpt = args.out_dir / "last.pt"
+    warm_started = False
 
-    if args.resume == "auto" and last_ckpt.exists():
+    if will_resume:
         ckpt = torch.load(last_ckpt, map_location="cpu", weights_only=False)
         model.load_state_dict(ckpt["model"])
         if "ema_model" in ckpt:
@@ -235,6 +238,7 @@ def main() -> None:
         state = init_ckpt.get("ema_model", init_ckpt["model"])
         model.load_state_dict(state, strict=True)
         ema_model.load_state_dict(state, strict=True)
+        warm_started = True
         print(
             f"Warm-started model & EMA weights from {args.init_weights} "
             f"(fresh optimizer/schedule; model_finite={_all_finite(model)})",
@@ -274,7 +278,81 @@ def main() -> None:
         )
         os.replace(tmp_path, path)
 
+    def _eval_ema(ep_label: int) -> dict[str, float]:
+        ema_model.eval()
+        va_sw_loss, va_sw_mae, va_sw_steps = 0.0, 0.0, 0
+        with torch.no_grad():
+            for vb_idx, batch in enumerate(val_swatch_loader):
+                batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+                with torch.amp.autocast(device_type=device.type, enabled=False):
+                    out = ema_model(batch["panel_input"].float(), batch["swatch_rgb"].float(), batch["has_swatch"].float())
+                    _, m = criterion(out, batch)
+                if not (np.isfinite(m["loss"]) and np.isfinite(m["y_mae_px"])):
+                    print(f"[WARN] Non-finite swatch val batch {vb_idx} at epoch {ep_label}", flush=True)
+                va_sw_loss += m["loss"]
+                va_sw_mae += m["y_mae_px"]
+                va_sw_steps += 1
+                del out, batch
+
+        va_sd_mae, va_sd_steps = 0.0, 0
+        c_tp, c_fp, c_fn = 0, 0, 0
+        with torch.no_grad():
+            for batch in val_seed_loader:
+                batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+                with torch.amp.autocast(device_type=device.type, enabled=False):
+                    out = ema_model(batch["panel_input"].float(), batch["swatch_rgb"].float(), batch["has_swatch"].float())
+                    _, m = criterion(out, batch)
+                    tp, fp, fn = censor_keypoint_prf1(out["censor_hm_logits"], batch["censor_hm"])
+                    c_tp += tp
+                    c_fp += fp
+                    c_fn += fn
+                va_sd_mae += m["y_mae_px"]
+                va_sd_steps += 1
+                del out, batch
+
+        va_p1_inst, va_p1_aux, va_p1_steps = 0.0, 0.0, 0
+        with torch.no_grad():
+            for batch in val_pass1_loader:
+                batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
+                with torch.amp.autocast(device_type=device.type, enabled=False):
+                    out = ema_model(batch["panel_input"].float(), batch["swatch_rgb"].float(), batch["has_swatch"].float())
+                    _, m = criterion(out, batch)
+                va_p1_inst += m["l_inst"]
+                va_p1_aux += m["l_aux"]
+                va_p1_steps += 1
+                del out, batch
+
+        va_sw_loss /= max(va_sw_steps, 1)
+        va_sw_mae /= max(va_sw_steps, 1)
+        va_sd_mae /= max(va_sd_steps, 1)
+        va_p1_inst /= max(va_p1_steps, 1)
+        va_p1_aux /= max(va_p1_steps, 1)
+        c_prec = c_tp / max(1, c_tp + c_fp)
+        c_rec = c_tp / max(1, c_tp + c_fn)
+        c_f1 = (2.0 * c_prec * c_rec) / max(1e-8, c_prec + c_rec)
+        return {
+            "val_loss": va_sw_loss,
+            "sw_mae": va_sw_mae,
+            "sd_mae": va_sd_mae,
+            "p1_inst": va_p1_inst,
+            "p1_aux": va_p1_aux,
+            "c_prec": c_prec,
+            "c_rec": c_rec,
+            "c_f1": c_f1,
+        }
+
     try:
+        if warm_started and start_epoch == 0:
+            base_m = _eval_ema(0)
+            print(
+                f"Epoch 000/{args.epochs} [warm-start baseline] | "
+                f"ema_val_loss={base_m['val_loss']:.3f} "
+                f"val_swatch_yMAE={base_m['sw_mae']:.2f}px val_seed_yMAE={base_m['sd_mae']:.2f}px "
+                f"val_cens_F1={base_m['c_f1']:.3f} (P={base_m['c_prec']:.2f} R={base_m['c_rec']:.2f}) "
+                f"val_p1_inst={base_m['p1_inst']:.3f} val_p1_aux={base_m['p1_aux']:.3f}",
+                flush=True,
+            )
+
         consec_nonfinite = 0
         ema_rollbacks = 0
         for epoch in range(start_epoch, args.epochs):
@@ -382,56 +460,9 @@ def main() -> None:
 
             # Evaluate EMA model strictly in FP32 across ALL 3 real inference modes:
             # (1) swatch-only, (2) seed-only (+ unbiased seed-guided censoring F1!), (3) Pass-1 (0, 0) discovery
-            ema_model.eval()
-            va_sw_loss, va_sw_mae, va_sw_steps = 0.0, 0.0, 0
-            with torch.no_grad():
-                for vb_idx, batch in enumerate(val_swatch_loader):
-                    batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-                    with torch.amp.autocast(device_type=device.type, enabled=False):
-                        out = ema_model(batch["panel_input"].float(), batch["swatch_rgb"].float(), batch["has_swatch"].float())
-                        _, m = criterion(out, batch)
-                    if not (np.isfinite(m["loss"]) and np.isfinite(m["y_mae_px"])):
-                        print(f"[WARN] Non-finite swatch val batch {vb_idx} at epoch {epoch+1}", flush=True)
-                    va_sw_loss += m["loss"]
-                    va_sw_mae += m["y_mae_px"]
-                    va_sw_steps += 1
-                    del out, batch
-
-            va_sd_mae, va_sd_steps = 0.0, 0
-            c_tp, c_fp, c_fn = 0, 0, 0
-            with torch.no_grad():
-                for batch in val_seed_loader:
-                    batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-                    with torch.amp.autocast(device_type=device.type, enabled=False):
-                        out = ema_model(batch["panel_input"].float(), batch["swatch_rgb"].float(), batch["has_swatch"].float())
-                        _, m = criterion(out, batch)
-                        tp, fp, fn = censor_keypoint_prf1(out["censor_hm_logits"], batch["censor_hm"])
-                        c_tp += tp
-                        c_fp += fp
-                        c_fn += fn
-                    va_sd_mae += m["y_mae_px"]
-                    va_sd_steps += 1
-                    del out, batch
-
-            va_p1_inst, va_p1_aux, va_p1_steps = 0.0, 0.0, 0
-            with torch.no_grad():
-                for batch in val_pass1_loader:
-                    batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-                    with torch.amp.autocast(device_type=device.type, enabled=False):
-                        out = ema_model(batch["panel_input"].float(), batch["swatch_rgb"].float(), batch["has_swatch"].float())
-                        _, m = criterion(out, batch)
-                    va_p1_inst += m["l_inst"]
-                    va_p1_aux += m["l_aux"]
-                    va_p1_steps += 1
-                    del out, batch
-
-            va_sw_mae /= max(va_sw_steps, 1)
-            va_sd_mae /= max(va_sd_steps, 1)
-            va_p1_inst /= max(va_p1_steps, 1)
-            va_p1_aux /= max(va_p1_steps, 1)
-            c_prec = c_tp / max(1, c_tp + c_fp)
-            c_rec = c_tp / max(1, c_tp + c_fn)
-            c_f1 = (2.0 * c_prec * c_rec) / max(1e-8, c_prec + c_rec)
+            val_m = _eval_ema(epoch + 1)
+            va_sw_mae = val_m["sw_mae"]
+            va_sd_mae = val_m["sd_mae"]
 
             n_st = max(steps, 1)
             a_st = max(arm_steps, 1)
@@ -440,10 +471,10 @@ def main() -> None:
                 f"Epoch {epoch+1:03d}/{args.epochs} | "
                 f"loss={tr_loss/n_st:.3f} (yCE={tr_yce/a_st:.2f} inst={tr_inst/n_st:.2f} cens={tr_cens/a_st:.2f}) "
                 f"train_yMAE={tr_mae/a_st:.2f}px | "
-                f"ema_val_loss={va_sw_loss/max(va_sw_steps,1):.3f} "
+                f"ema_val_loss={val_m['val_loss']:.3f} "
                 f"val_swatch_yMAE={va_sw_mae:.2f}px val_seed_yMAE={va_sd_mae:.2f}px "
-                f"val_cens_F1={c_f1:.3f} (P={c_prec:.2f} R={c_rec:.2f}) "
-                f"val_p1_inst={va_p1_inst:.3f} val_p1_aux={va_p1_aux:.3f}",
+                f"val_cens_F1={val_m['c_f1']:.3f} (P={val_m['c_prec']:.2f} R={val_m['c_rec']:.2f}) "
+                f"val_p1_inst={val_m['p1_inst']:.3f} val_p1_aux={val_m['p1_aux']:.3f}",
                 flush=True,
             )
 

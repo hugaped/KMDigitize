@@ -55,6 +55,8 @@ def main() -> None:
     parser.add_argument("--resume", type=str, default="auto", help="'auto', 'none', or path to last.pt")
     parser.add_argument("--exclude-engine", action="append", default=None, help="Engine(s) to hold out for LOPO")
     parser.add_argument("--max-samples", type=int, default=None, help="Optional cap for smoke runs")
+    parser.add_argument("--lr0", type=float, default=None, help="Optional initial LR override (e.g. 2e-3 for warm-start fine-tuning)")
+    parser.add_argument("--cos-lr", action="store_true", help="Enable cosine learning rate schedule")
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
 
@@ -115,7 +117,7 @@ def main() -> None:
 
     model.add_callback("on_train_epoch_end", _on_epoch_end)
 
-    model.train(
+    train_kwargs: dict[str, object] = dict(
         data=str(yaml_path),
         epochs=args.epochs,
         imgsz=args.img_size,
@@ -134,6 +136,13 @@ def main() -> None:
         perspective=0.0,  # Preserve axis orthogonality
         shear=0.0,
     )
+    if not resume_flag:
+        if args.lr0 is not None:
+            train_kwargs["lr0"] = float(args.lr0)
+        if args.cos_lr:
+            train_kwargs["cos_lr"] = True
+
+    model.train(**train_kwargs)
 
 
 if __name__ == "__main__":
